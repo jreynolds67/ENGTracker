@@ -13,9 +13,19 @@
   }
 }
 * { box-sizing: border-box; }
+[hidden] { display: none !important; }  /* our display:flex rules would otherwise defeat the hidden attribute */
 body { margin: 0; background: var(--bg); color: var(--text); font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; }
 header { display: flex; align-items: center; gap: 24px; background: var(--panel); border-bottom: 1px solid var(--line); padding: 0 20px; position: sticky; top: 0; z-index: 5; flex-wrap: wrap; }
-.brand { font-weight: 700; font-size: 16px; padding: 12px 0; }
+.brand { font-weight: 700; font-size: 16px; padding: 12px 0; color: var(--text); text-decoration: none; }
+.tiles { display: grid; gap: 14px; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); margin-bottom: 16px; }
+.tile { text-align: left; padding: 16px 18px; border-radius: 12px; display: flex; flex-direction: column; gap: 4px; }
+.tile b { font-size: 16px; color: var(--accent); }
+.tile span { color: var(--muted); font-size: 13px; }
+.tile:hover { border-color: var(--accent); }
+.stat.link { cursor: pointer; }
+.stat.link:hover { border-color: var(--accent); }
+.typebar { display: flex; gap: 8px; align-items: center; margin-bottom: 12px; flex-wrap: wrap; }
+.chip input[type=checkbox] { margin: 0; }
 nav { display: flex; gap: 2px; flex-wrap: wrap; }
 nav a { padding: 14px 12px; color: var(--muted); text-decoration: none; border-bottom: 2px solid transparent; font-weight: 500; }
 nav a:hover { color: var(--text); }

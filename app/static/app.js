@@ -123,6 +123,10 @@ function widget(type, key, val, opts, ctx) {
       if (!txt.hidden) txt.focus();
     });
     combo.getValue = () => (sel.value === "__new" ? txt.value.trim() : sel.value);
+    combo.setValue = v => {
+      if (v && ![...sel.options].some(o => o.value === v)) sel.insertBefore(h("option", { value: v }, v), sel.lastChild);
+      sel.value = v || ""; txt.hidden = true;
+    };
     combo.onChange = fn => { sel.addEventListener("change", fn); };
     return combo;
   }
@@ -169,6 +173,7 @@ function openForm(kind, rec, onDone, prefill = {}) {
     if (w.onChange) w.onChange(refresh);
   }
   if (kind === "changes") attachVersionHints(inputs, labels);
+  attachEquipmentDefaults(inputs, !editing);
   if (!editing) {
     inputs.note = widget("area", "note", "", {});
     form.append(h("label", { class: "full" }, h("span", {}, "Notes (optional — more can be added any time)"), inputs.note));
@@ -192,6 +197,21 @@ function equipInfo(name) {
   const n = (name || "").trim().toLowerCase();
   const key = Object.keys(META.equipment_info || {}).find(k => k.toLowerCase() === n);
   return key ? META.equipment_info[key] : null;
+}
+
+// Picking equipment fills in that equipment's Location and Vendor (when the form has those fields and they're still empty).
+function attachEquipmentDefaults(inputs, applyNow) {
+  if (!inputs.equipment) return;
+  const fill = () => {
+    const info = equipInfo(inputs.equipment.getValue());
+    if (!info) return;
+    for (const f of ["location", "vendor"]) {
+      if (info[f] && inputs[f] && inputs[f].setValue && !inputs[f].getValue()) inputs[f].setValue(info[f]);
+    }
+  };
+  inputs.equipment.addEventListener("change", fill);
+  inputs.equipment.addEventListener("input", fill);
+  if (applyNow) fill();  // e.g. "Log a change" opened from an equipment page with the name pre-filled
 }
 
 // Under the Equipment field on a change form: the versions the inventory reports, click to fill "Version from".
@@ -268,30 +288,17 @@ async function openDetail(kind, id) {
   ], foot);
 }
 
-// ---------------------------------------------------------------- list views
+// ---------------------------------------------------------------- shared table helpers
 const COLS = {
   changes: [
     ["When", r => fmt(r.occurred_at), "nowrap"], ["Location", r => r.location], ["Equipment", r => r.equipment],
     ["Version", r => (r.from_version || r.to_version) ? h("span", { class: "ver" }, `${r.from_version || "?"} → ${r.to_version || "?"}`) : ""],
     ["Type", r => r.change_type], ["Engineer", r => r.engineer], ["Summary", r => r.summary], ["📝", r => r.note_count || ""],
   ],
-  issues: [
-    ["Opened", r => fmt(r.opened_at), "nowrap"], ["Status", r => statusBadge(r.status)], ["Issue", r => r.title],
-    ["Where", r => [r.location, r.equipment].filter(Boolean).join(" · ")], ["Owner", r => r.owner],
-    ["Vendor", r => [r.vendor, r.vendor_ticket && "#" + r.vendor_ticket].filter(Boolean).join(" ")],
-    ["Age", r => r.status === "Resolved" ? durText(r.opened_at, r.resolved_at) : ageText(r.opened_at)], ["📝", r => r.note_count || ""],
-  ],
-  access: [
-    ["Start", r => fmt(r.start_at), "nowrap"],
-    ["End", r => r.end_at ? fmt(r.end_at) + " (" + durText(r.start_at, r.end_at) + ")" : h("span", { class: "badge b-warn live" }, "IN PROGRESS"), "nowrap"],
-    ["Vendor", r => [r.vendor, r.vendor_person && "(" + r.vendor_person + ")"].filter(Boolean).join(" ")], ["Method", r => r.method],
-    ["Where", r => [r.location, r.equipment].filter(Boolean).join(" · ")], ["Reason", r => r.reason], ["Authorized by", r => r.authorized_by],
-    ["📝", r => r.note_count || ""],
-  ],
 };
 
-function table(kind, rows, cols = COLS[kind]) {
-  if (!rows.length) return h("div", { class: "card empty" }, "Nothing here yet.");
+function table(kind, rows, cols = COLS[kind], empty = "Nothing here yet.") {
+  if (!rows.length) return h("div", { class: "card empty" }, empty);
   return h("div", { class: "tablewrap" }, h("table", {},
     h("thead", {}, h("tr", {}, cols.map(c => h("th", {}, c[0])))),
     h("tbody", {}, rows.map(r => h("tr", { onclick: guard(() => openDetail(r.kind || kind, r.id)) },
@@ -299,143 +306,179 @@ function table(kind, rows, cols = COLS[kind]) {
 }
 
 const filterState = {};
-function listView(kind) {
-  const def = DEFS[kind];
-  const st = filterState[kind] ||= {};
-  const results = h("div");
-  const mk = (label, name, el) => h("label", {}, label, el);
-  const opts = (arr) => [h("option", { value: "" }, "All"), arr.map(x => h("option", { value: x }, x))];
-  const ctl = {
-    q: h("input", { type: "search", placeholder: "Search…", value: st.q || "" }),
-    location: h("select", {}, opts(META.lists.locations)),
-    equipment: h("select", {}, opts(META.equipment)),
-    from: h("input", { type: "date", value: st.from || "" }), to: h("input", { type: "date", value: st.to || "" }),
-  };
-  if (kind === "issues") { ctl.status = h("select", {}, h("option", { value: "" }, "All"), h("option", { value: "__active" }, "Not resolved"), META.issue_statuses.map(x => h("option", { value: x }, x))); }
-  if (kind === "access") { ctl.open = h("select", {}, h("option", { value: "" }, "All"), h("option", { value: "1" }, "In progress only")); }
-  for (const k of Object.keys(ctl)) if (st[k] != null) ctl[k].value = st[k];
+const ALL_KINDS = ["changes", "issues", "access"];
+const KIND_BADGE = { changes: ["Change", "b-info"], issues: ["Issue", "b-bad"], access: ["Vendor", "b-warn"] };
+const KIND_PLURAL = { changes: "Changes", issues: "Issues", access: "Vendor access" };
+const versionText = r => (r.from_version || r.to_version) ? `${r.from_version || "?"} → ${r.to_version || "?"}` : "";
+const where = r => [r.location, r.equipment].filter(Boolean).join(" · ");
+const who = r => r.engineer || r.owner || r.authorized_by;
+const kindBadge = r => h("span", { class: "badge " + KIND_BADGE[r.kind][1] }, KIND_BADGE[r.kind][0]);
+
+function statusCell(r) {
+  if (r.kind === "changes") return r.change_type ? h("span", { class: "badge b-gray" }, r.change_type) : "";
+  if (r.kind === "issues") return [statusBadge(r.status), r.status !== "Resolved" && h("div", { class: "muted" },
+    r.status === "Waiting on Vendor" ? "waiting " + ageText(r.waiting_since) : "open " + ageText(r.opened_at))];
+  return r.end_at
+    ? [h("span", { class: "badge b-gray" }, "Completed"), h("div", { class: "muted nowrap" }, `${r.method} · ${durText(r.start_at, r.end_at)}`)]
+    : [h("span", { class: "badge b-warn live" }, "IN PROGRESS"), h("div", { class: "muted" }, r.method)];
+}
+function whatCell(r) {
+  if (r.kind === "changes") return [versionText(r) && h("span", { class: "ver" }, versionText(r)), r.summary && ` ${r.summary}`];
+  if (r.kind === "issues") return [r.title, r.vendor && h("div", { class: "muted" }, `Vendor: ${r.vendor}${r.vendor_ticket ? " #" + r.vendor_ticket : ""}`)];
+  return `${r.vendor}${r.vendor_person ? " (" + r.vendor_person + ")" : ""} — ${r.reason}`;
+}
+const ACTIVITY_COLS = [
+  ["When", r => fmt(r.when), "nowrap"], ["Type", kindBadge], ["Status", statusCell], ["Where", where],
+  ["What", whatCell], ["Who", who], ["📝", r => r.note_count || ""],
+];
+
+// ---------------------------------------------------------------- activity (changes + issues + vendor access)
+const defaultActivity = () => ({ types: [...ALL_KINDS], q: "", show: "", location: "", equipment: "", person: "", vendor: "",
+  from: "", to: "", around: "", days: "3" });
+
+/** Jump to the Activity tab with some filters preset (used by dashboard tiles and old links). */
+function goActivity(preset = {}) {
+  filterState.activity = { ...defaultActivity(), ...preset };
+  if (location.hash === "#/activity") route(); else location.hash = "#/activity";
+}
+
+async function activityView() {
+  const st = filterState.activity ||= defaultActivity();
+  const results = h("div"), note = h("div", { class: "muted", style: "margin:-4px 0 10px" });
+  const opts = arr => [h("option", { value: "" }, "All"), arr.map(x => h("option", { value: x }, x))];
+  const sel = (arr, v) => { const s = h("select", {}, opts(arr)); s.value = v || ""; return s; };
+  const q = h("input", { type: "search", placeholder: "Search everything…", value: st.q });
+  const show = h("select", {}, [["", "Everything"], ["__active", "Issues: not resolved"], ...META.issue_statuses.map(s => [s, "Issues: " + s]),
+    ["__open", "Vendor sessions: in progress"]].map(([v, t]) => h("option", { value: v }, t)));
+  show.value = st.show;
+  const locSel = sel(META.lists.locations, st.location), eqSel = sel(META.equipment, st.equipment);
+  const personSel = sel(META.lists.engineers, st.person), vendorSel = sel(META.lists.vendors, st.vendor);
+  const from = h("input", { type: "date", value: st.from }), to = h("input", { type: "date", value: st.to });
+  const around = h("input", { type: "date", value: st.around });
+  const days = h("select", {}, ["1", "2", "3", "7", "14"].map(n => h("option", { value: n }, "± " + n + " day" + (n > 1 ? "s" : ""))));
+  days.value = st.days;
+  const typeBoxes = ALL_KINDS.map(k => { const cb = h("input", { type: "checkbox" }); cb.checked = st.types.includes(k); return [k, cb]; });
+  const exportBox = h("span", { style: "display:flex;gap:6px" });
+  const checked = () => typeBoxes.filter(([, cb]) => cb.checked).map(([k]) => k);
+
   const params = () => {
-    const p = {};
-    for (const k in ctl) p[k] = ctl[k].value;
-    Object.assign(st, p);
-    if (p.status === "__active") { p.status = ""; p.active = "1"; }
+    const p = { q: q.value, location: locSel.value, equipment: eqSel.value, person: personSel.value, vendor: vendorSel.value, from: from.value, to: to.value };
+    if (show.value === "__active") p.active = "1"; else if (show.value === "__open") p.open = "1"; else if (show.value) p.status = show.value;
     return p;
+  };
+  // Which record types a filter combination can apply to (mirrors the server's narrowing).
+  const applicable = p => {
+    let k = checked();
+    if (p.status || p.active) k = k.filter(x => x === "issues");
+    if (p.open) k = k.filter(x => x === "access");
+    if (p.vendor) k = k.filter(x => x !== "changes");
+    return k;
   };
   const run = guard(async () => {
     const p = params();
-    const rows = await api("GET", `/api/${kind}?${qs(p)}`);
-    results.replaceChildren(table(kind, rows));
-    exportLink.href = `/api/export/${kind}.csv?${qs(p)}`;
+    Object.assign(st, { types: checked(), q: p.q, show: show.value, location: p.location, equipment: p.equipment, person: p.person,
+      vendor: p.vendor, from: p.from, to: p.to, around: around.value, days: days.value });
+    note.textContent = (p.status || p.active || p.open) ? "A status filter shows only the record types that have that status."
+      : p.vendor ? "Vendor filter shows issues and vendor access only (changes have no vendor)." : "";
+    if (!checked().length) { results.replaceChildren(h("div", { class: "card empty" }, "Tick at least one type above.")); exportBox.replaceChildren(); return; }
+    const rows = await api("GET", `/api/timeline?${qs({ ...p, types: checked().join(","), limit: 500 })}`);
+    results.replaceChildren(table(null, rows, ACTIVITY_COLS, "Nothing matches these filters."),
+      rows.length >= 500 && h("p", { class: "muted" }, "Showing the newest 500. Narrow the dates or filters to see older items."));
+    exportBox.replaceChildren(...applicable(p).map(k => h("a", { class: "btn", href: `/api/export/${k}.csv?${qs(p)}` }, `⬇ ${KIND_PLURAL[k]} CSV`)));
   });
-  const exportLink = h("a", { class: "btn", href: "#" }, "⬇ Export CSV");
+  const useAround = () => {
+    if (!around.value) return;
+    const c = new Date(around.value + "T12:00"), n = +days.value, f = new Date(c), t = new Date(c);
+    f.setDate(c.getDate() - n); t.setDate(c.getDate() + n);
+    from.value = f.toISOString().slice(0, 10); to.value = t.toISOString().slice(0, 10); run();
+  };
   let timer;
-  for (const k in ctl) ctl[k].addEventListener(k === "q" ? "input" : "change", () => { clearTimeout(timer); timer = setTimeout(run, 200); });
+  q.addEventListener("input", () => { clearTimeout(timer); timer = setTimeout(run, 200); });
+  [show, locSel, eqSel, personSel, vendorSel, from, to, ...typeBoxes.map(x => x[1])].forEach(e => e.addEventListener("change", run));
+  around.addEventListener("change", useAround); days.addEventListener("change", useAround);
+
   view.replaceChildren(
-    h("div", { class: "bar" }, h("h1", {}, def.plural), h("span", { class: "grow" }), exportLink,
-      h("button", { class: "primary", onclick: () => openForm(kind, null, refreshView) }, `＋ New ${def.title.toLowerCase()}`)),
-    h("div", { class: "filters" }, mk("Search", "q", ctl.q), mk("Location", "", ctl.location), mk("Equipment", "", ctl.equipment),
-      ctl.status && mk("Status", "", ctl.status), ctl.open && mk("Show", "", ctl.open), mk("From", "", ctl.from), mk("To", "", ctl.to),
-      h("button", { onclick: () => { for (const k in ctl) { ctl[k].value = ""; st[k] = ""; } run(); } }, "Clear")),
-    results);
+    h("div", { class: "bar" }, h("h1", {}, "Activity"), h("span", { class: "grow" }), exportBox,
+      h("button", { onclick: () => openForm("access", null, refreshView) }, "＋ Vendor access"),
+      h("button", { onclick: () => openForm("issues", null, refreshView) }, "＋ Issue"),
+      h("button", { class: "primary", onclick: () => openForm("changes", null, refreshView) }, "＋ Log a change")),
+    h("div", { class: "typebar" }, h("span", { class: "muted" }, "Show:"),
+      typeBoxes.map(([k, cb]) => h("label", { class: "chip" }, cb, KIND_PLURAL[k]))),
+    h("div", { class: "filters" }, h("label", {}, "Search", q), h("label", {}, "Status", show), h("label", {}, "Location", locSel),
+      h("label", {}, "Equipment", eqSel), h("label", {}, "Person", personSel), h("label", {}, "Vendor", vendorSel),
+      h("label", {}, "From", from), h("label", {}, "To", to),
+      h("label", { title: "Pick the day a problem started to see everything around it" }, "Problem started around", around), h("label", {}, "Window", days),
+      h("button", { onclick: () => { filterState.activity = defaultActivity(); activityView(); } }, "Clear")),
+    note, results);
   run();
 }
 
-// ---------------------------------------------------------------- dashboard
+// ---------------------------------------------------------------- dashboard (home)
 async function dashboardView() {
-  const d = await api("GET", "/api/dashboard");
-  const section = (title, rows, render, empty) => h("div", { class: "card" }, h("h2", {}, `${title} (${rows.length})`),
+  const [d, recent] = await Promise.all([api("GET", "/api/dashboard"), api("GET", "/api/timeline?limit=12")]);
+  const section = (title, rows, render, empty, more) => h("div", { class: "card" },
+    h("div", { style: "display:flex;justify-content:space-between;align-items:baseline" }, h("h2", {}, `${title} (${rows.length})`), more),
     rows.length ? rows.map(render) : h("div", { class: "muted" }, empty));
   const issueItem = r => h("div", { class: "item", onclick: guard(() => openDetail("issues", r.id)) },
     h("div", {}, h("div", {}, r.title), h("div", { class: "muted" }, [r.location, r.equipment, r.vendor && "vendor: " + r.vendor, r.vendor_ticket && "#" + r.vendor_ticket].filter(Boolean).join(" · "))),
     h("div", { style: "text-align:right" }, statusBadge(r.status), h("div", { class: "muted" }, (r.status === "Waiting on Vendor" ? "waiting " + ageText(r.waiting_since) : "open " + ageText(r.opened_at)))));
+  const tile = (kind, title, desc) => h("button", { class: "tile", onclick: () => openForm(kind, null, refreshView) }, h("b", {}, title), h("span", {}, desc));
+  const stat = (n, label, preset) => h("div", { class: "stat link", onclick: () => goActivity(preset), title: "Show these in Activity" }, h("b", {}, n), label);
+  const headline = r => r.kind === "changes" ? [r.equipment, versionText(r) && "  ", versionText(r) && h("span", { class: "ver" }, versionText(r))]
+    : r.kind === "issues" ? r.title : `${r.vendor}: ${r.reason}`;
+  const seeAll = h("a", { href: "#/activity", class: "muted" }, "See all activity →");
+
   view.replaceChildren(
-    h("div", { class: "bar" }, h("h1", {}, "Dashboard"), h("span", { class: "grow" }),
-      h("button", { onclick: () => openForm("access", null, refreshView) }, "＋ Vendor access"),
-      h("button", { onclick: () => openForm("issues", null, refreshView) }, "＋ Issue"),
-      h("button", { class: "primary", onclick: () => openForm("changes", null, refreshView) }, "＋ Log a change")),
+    h("div", { class: "bar" }, h("h1", {}, "Dashboard")),
+    h("div", { class: "tiles" },
+      tile("changes", "＋ Log a change", "Software or firmware update, config or hardware change"),
+      tile("issues", "＋ Report an issue", "Something broken, or being tracked / waiting on a vendor"),
+      tile("access", "＋ Log vendor access", "Remote session or on-site vendor visit")),
     h("div", { class: "stats" },
-      h("div", { class: "stat" }, h("b", {}, d.active.length), "Active issues"),
-      h("div", { class: "stat" }, h("b", {}, d.waiting.length), "Waiting on vendor"),
-      h("div", { class: "stat" }, h("b", {}, d.open_access.length), "Vendor sessions open")),
+      stat(d.active.length + d.waiting.length, "Unresolved issues", { types: ["issues"], show: "__active" }),
+      stat(d.waiting.length, "Waiting on vendor", { types: ["issues"], show: "Waiting on Vendor" }),
+      stat(d.open_access.length, "Vendor sessions open", { types: ["access"], show: "__open" })),
     h("div", { class: "grid" },
       section("Waiting on vendor", d.waiting, issueItem, "Nothing waiting on a vendor."),
-      section("Active issues", d.active, issueItem, "No active issues."),
+      section("Other active issues", d.active, issueItem, "No other active issues."),
       section("Vendor access in progress", d.open_access, r => h("div", { class: "item", onclick: guard(() => openDetail("access", r.id)) },
-        h("div", {}, h("div", {}, `${r.vendor}${r.vendor_person ? " — " + r.vendor_person : ""}`), h("div", { class: "muted" }, `${r.method} · ${[r.location, r.equipment].filter(Boolean).join(" · ")} · since ${fmt(r.start_at)}`)),
+        h("div", {}, h("div", {}, `${r.vendor}${r.vendor_person ? " — " + r.vendor_person : ""}`), h("div", { class: "muted" }, `${r.method} · ${where(r)} · since ${fmt(r.start_at)}`)),
         h("button", { class: "small", onclick: guard(async e => { e.stopPropagation(); await api("POST", `/api/access/${r.id}/end`); refreshView(); }) }, "End session")), "No open vendor sessions."),
-      section("Recent changes", d.recent_changes, r => h("div", { class: "item", onclick: guard(() => openDetail("changes", r.id)) },
-        h("div", {}, h("div", {}, `${r.equipment}  `, (r.from_version || r.to_version) && h("span", { class: "ver" }, `${r.from_version || "?"} → ${r.to_version || "?"}`)),
-          h("div", { class: "muted" }, `${r.location} · ${r.engineer}`)), h("div", { class: "muted nowrap" }, fmt(r.occurred_at))), "No changes logged yet.")));
-}
-
-// ---------------------------------------------------------------- timeline
-const KIND_BADGE = { changes: ["Change", "b-info"], issues: ["Issue", "b-bad"], access: ["Vendor", "b-warn"] };
-async function timelineView() {
-  const st = filterState.timeline ||= { around: "", days: "3", from: "", to: "" };
-  if (!st.from && !st.to && !st.around) {
-    const d = new Date(); d.setDate(d.getDate() - 14);
-    st.from = d.toISOString().slice(0, 10);
-  }
-  const results = h("div");
-  const around = h("input", { type: "date", value: st.around }), days = h("select", {}, ["1", "2", "3", "7", "14"].map(n => h("option", { value: n }, "± " + n + " day" + (n > 1 ? "s" : ""))));
-  days.value = st.days;
-  const from = h("input", { type: "date", value: st.from }), to = h("input", { type: "date", value: st.to });
-  const loc = h("select", {}, h("option", { value: "" }, "All"), META.lists.locations.map(x => h("option", { value: x }, x)));
-  const eq = h("select", {}, h("option", { value: "" }, "All"), META.equipment.map(x => h("option", { value: x }, x)));
-  loc.value = st.location || ""; eq.value = st.equipment || "";
-  const run = guard(async () => {
-    Object.assign(st, { around: around.value, days: days.value, from: from.value, to: to.value, location: loc.value, equipment: eq.value });
-    const rows = await api("GET", `/api/timeline?${qs({ from: from.value, to: to.value, location: loc.value, equipment: eq.value })}`);
-    results.replaceChildren(table(null, rows, [
-      ["When", r => fmt(r.when), "nowrap"], ["Type", r => h("span", { class: "badge " + KIND_BADGE[r.kind][1] }, KIND_BADGE[r.kind][0])],
-      ["Where", r => [r.location, r.equipment].filter(Boolean).join(" · ")],
-      ["What", r => r.kind === "changes" ? [r.change_type, (r.from_version || r.to_version) && `${r.from_version || "?"} → ${r.to_version || "?"}`, r.summary].filter(Boolean).join(" — ")
-        : r.kind === "issues" ? `${r.title} [${r.status}]` : `${r.vendor}: ${r.reason}`],
-      ["Who", r => r.engineer || r.owner || r.authorized_by],
-    ]));
-  });
-  const useAround = () => {
-    if (!around.value) return;
-    const c = new Date(around.value + "T12:00"), n = +days.value;
-    const f = new Date(c), t = new Date(c); f.setDate(c.getDate() - n); t.setDate(c.getDate() + n);
-    from.value = f.toISOString().slice(0, 10); to.value = t.toISOString().slice(0, 10); run();
-  };
-  around.addEventListener("change", useAround); days.addEventListener("change", useAround);
-  [from, to, loc, eq].forEach(e => e.addEventListener("change", run));
-  view.replaceChildren(
-    h("div", { class: "bar" }, h("h1", {}, "Timeline"), h("span", { class: "muted" }, "Everything that happened, across changes, issues and vendor access — find what changed around the day a problem started.")),
-    h("div", { class: "filters" }, h("label", {}, "Problem started around", around), h("label", {}, "Window", days),
-      h("label", {}, "From", from), h("label", {}, "To", to), h("label", {}, "Location", loc), h("label", {}, "Equipment", eq)),
-    results);
-  run();
+      section("Recent activity", recent, r => h("div", { class: "item", onclick: guard(() => openDetail(r.kind, r.id)) },
+        h("div", {}, h("div", {}, kindBadge(r), " ", headline(r)), h("div", { class: "muted" }, [where(r), who(r)].filter(Boolean).join(" · "))),
+        h("div", { class: "muted nowrap" }, fmt(r.when))), "Nothing logged yet.", seeAll)));
 }
 
 // ---------------------------------------------------------------- equipment
 const compChips = comps => h("div", {}, comps.filter(c => c.sw).map(c => h("div", { class: "nowrap" }, `${c.label} `, h("span", { class: "ver" }, c.sw))));
+const usageOf = async (what, name) => (await api("GET", `/api/usage/${what}/${encodeURIComponent(name)}`)).count;
+const records = n => `${n} existing record${n === 1 ? "" : "s"}`;
 
 async function equipmentView() {
   const { items, last_import } = await api("GET", "/api/equipment");
   const st = filterState.equipment ||= { q: "", show: "" };
   const results = h("div");
   const q = h("input", { type: "search", placeholder: "Search name, model, IP, serial…", value: st.q });
-  const show = h("select", {}, [["", "All equipment"], ["differs", "Inventory ≠ last logged change"], ["logged", "Has logged changes"], ["unlogged", "Never logged"]]
-    .map(([v, t]) => h("option", { value: v }, t)));
+  const show = h("select", {}, [["", "All equipment"], ["differs", "Inventory ≠ last logged change"], ["logged", "Has logged changes"],
+    ["unlogged", "Never logged"], ["removed", "Removed"]].map(([v, t]) => h("option", { value: v }, t)));
   show.value = st.show;
   const render = () => {
     Object.assign(st, { q: q.value, show: show.value });
     const needle = q.value.trim().toLowerCase();
-    const rows = items.filter(i =>
-      (!needle || [i.name, i.model, i.ip, i.serial].some(x => (x || "").toLowerCase().includes(needle))) &&
-      (!show.value || (show.value === "differs" ? i.differs : show.value === "logged" ? i.change_count > 0 : i.change_count === 0)));
+    const pool = items.filter(i => (show.value === "removed") === i.hidden);
+    const rows = pool.filter(i =>
+      (!needle || [i.name, i.model, i.ip, i.serial, i.vendor, i.location].some(x => (x || "").toLowerCase().includes(needle))) &&
+      (!show.value || show.value === "removed" || (show.value === "differs" ? i.differs : show.value === "logged" ? i.change_count > 0 : i.change_count === 0)));
     results.replaceChildren(rows.length ? h("div", { class: "tablewrap" }, h("table", {},
-      h("thead", {}, h("tr", {}, ["Equipment", "Model", "IP", "Serial", "Versions (inventory)", "Last logged change", ""].map(t => h("th", {}, t)))),
+      h("thead", {}, h("tr", {}, ["Equipment", "Location", "Vendor", "Model", "IP", "Serial", "Versions (inventory)", "Last logged change", ""].map(t => h("th", {}, t)))),
       h("tbody", {}, rows.map(i => h("tr", { onclick: () => equipmentDetail(i) },
-        h("td", {}, i.name, !i.in_inventory && h("div", { class: "muted" }, "not in inventory")), h("td", {}, i.model), h("td", { class: "ver" }, i.ip),
-        h("td", { class: "ver" }, i.serial), h("td", {}, compChips(i.components)),
+        h("td", {}, i.name, !i.id ? h("div", { class: "muted" }, "only in logged records") : i.source === "manual" ? h("div", { class: "muted" }, "added manually") : null),
+        h("td", {}, i.location), h("td", {}, i.vendor), h("td", {}, i.model), h("td", { class: "ver" }, i.ip), h("td", { class: "ver" }, i.serial), h("td", {}, compChips(i.components)),
         h("td", {}, i.last_change ? [h("span", { class: "ver" }, `${i.last_change.from_version || "?"} → ${i.last_change.to_version || "?"}`),
           h("div", { class: "muted nowrap" }, `${fmt(i.last_change.when)} · ${i.last_change.engineer}`)] : h("span", { class: "muted" }, "—")),
         h("td", {}, i.differs && h("span", { class: "badge b-warn", title: "The last logged version isn't one the inventory reports. A change may be missing from the log." }, "⚠ check log")))))))
-      : h("div", { class: "card empty" }, items.length ? "No equipment matches." : "No equipment yet. Import a Cerebrum inventory file to pre-populate this list."));
+      : h("div", { class: "card empty" }, show.value === "removed" ? "No removed equipment." : items.length ? "No equipment matches."
+        : "No equipment yet. Import a Cerebrum inventory file or add equipment by hand."));
   };
   q.addEventListener("input", render); show.addEventListener("change", render);
 
@@ -450,7 +493,8 @@ async function equipmentView() {
   const stamp = last_import ? `Inventory last imported ${fmt(last_import.at)} (file generated ${last_import.file_time}).` : "No inventory imported yet.";
   view.replaceChildren(
     h("div", { class: "bar" }, h("h1", {}, "Equipment"), h("span", { class: "muted" }, stamp), h("span", { class: "grow" }),
-      h("button", { onclick: () => file.click() }, "⬆ Import Cerebrum inventory…"), file),
+      h("button", { onclick: () => file.click() }, "⬆ Import Cerebrum inventory…"), file,
+      h("button", { class: "primary", onclick: () => equipmentForm(null, null, equipmentView) }, "＋ Add equipment")),
     h("div", { class: "filters" }, h("label", {}, "Search", q), h("label", {}, "Show", show)),
     results);
   render();
@@ -459,7 +503,8 @@ async function equipmentView() {
 function importSummary(r) {
   const vc = r.version_changes;
   showDialog("Inventory imported", [
-    h("p", {}, `${r.devices} devices: ${r.added} added, ${r.updated} updated, ${r.unchanged} unchanged.`),
+    h("p", {}, `${r.devices} devices: ${r.added} added, ${r.updated} updated, ${r.unchanged} unchanged.`
+      + (r.skipped_removed ? ` ${r.skipped_removed} skipped because you removed them.` : "")),
     vc.length ? [h("h2", {}, `Versions that changed since the last import (${vc.length})`),
       h("p", { class: "muted" }, "If these weren't logged yet, log them now while you remember who did it."),
       h("table", {}, h("tbody", {}, vc.map(c => h("tr", {}, h("td", {}, c.name), h("td", {}, c.component),
@@ -470,25 +515,95 @@ function importSummary(r) {
   ], [h("button", { class: "primary", onclick: () => dlg.close() }, "Done")]);
 }
 
+/** Add (item = null) or edit equipment. Renaming can also rewrite existing records. */
+async function equipmentForm(item, prefill, after) {
+  const editing = !!(item && item.id), manual = !editing || item.source === "manual";
+  const base = item || prefill || {};
+  const swNow = ((base.components || []).find(c => c.sw) || {}).sw || "";
+  const f = { name: h("input", { value: base.name || "" }), model: h("input", { value: base.model || "" }),
+    ip: h("input", { value: base.ip || "" }), serial: h("input", { value: base.serial || "" }), sw: h("input", { value: manual ? swNow : "" }),
+    // pick from the lists or choose "＋ Add new…"; a new name joins the Location / Vendor list on save
+    vendor: widget("list:vendors", "vendor", base.vendor, {}), location: widget("list:locations", "location", base.location, {}) };
+  const used = editing ? await usageOf("equipment", item.name) : 0;
+  const upd = h("input", { type: "checkbox" }); upd.checked = true;
+  const updRow = h("label", { class: "full", style: "flex-direction:row;align-items:center;gap:8px", hidden: true }, upd,
+    `Also rename it in the ${records(used)} using this name (each gets a line in its edit history)`);
+  f.name.addEventListener("input", () => { updRow.hidden = !(used > 0 && f.name.value.trim() && f.name.value.trim() !== item.name); });
+  const field = (label, el, o = {}) => h("label", { class: o.full ? "full" : "" }, h("span", { class: o.req ? "req" : "" }, label), el);
+  const save = h("button", { class: "primary" }, editing ? "Save changes" : "Add equipment");
+  save.addEventListener("click", guard(async () => {
+    if (!f.name.value.trim()) throw new Error('"Name" is required');
+    const body = { name: f.name.value, model: f.model.value, ip: f.ip.value, serial: f.serial.value, sw_version: f.sw.value,
+      vendor: f.vendor.getValue(), location: f.location.getValue(), update_records: !updRow.hidden && upd.checked };
+    const res = editing ? await api("PUT", `/api/equipment/${item.id}`, body) : await api("POST", "/api/equipment", body);
+    dlg.close(); await loadMeta();
+    toast(res.records_updated ? `Saved. ${records(res.records_updated)} renamed.` : "Saved", true); after && after();
+  }));
+  showDialog(editing ? `Edit ${item.name}` : "Add equipment", [
+    h("div", { class: "form" }, field("Name", f.name, { req: 1, full: 1 }), field("Vendor", f.vendor), field("Location", f.location),
+      field("Model", f.model), field("IP address", f.ip), field("Serial number", f.serial),
+      manual ? field("Software version (optional)", f.sw) : h("div", { class: "muted" }, "Versions come from the inventory import."), updRow),
+    editing && item.source !== "manual" && h("p", { class: "muted" }, "Edits here are kept when you re-import the inventory; only the version numbers refresh."),
+  ], [h("button", { onclick: () => dlg.close() }, "Cancel"), save]);
+}
+
+async function removeEquipment(i) {
+  const n = await usageOf("equipment", i.name);
+  if (!confirm(`Remove "${i.name}" from the equipment list?\n\n${records(n)} mention it and will be kept as they are. `
+    + `Re-importing the inventory will not bring it back; you can restore it from Show → Removed.`)) return;
+  await api("DELETE", `/api/equipment/${i.id}`); dlg.close(); await loadMeta(); toast("Removed", true); equipmentView();
+}
+
 async function equipmentDetail(i) {
   const changes = await api("GET", `/api/changes?${qs({ equipment: i.name })}`);
-  showDialog(i.name, [
-    h("dl", {}, [["Model", i.model], ["IP address", i.ip], ["Serial", i.serial]].filter(x => x[1]).flatMap(([k, v]) => [h("dt", {}, k), h("dd", {}, v)])),
-    i.components.length ? [h("h2", {}, "Versions reported by inventory"), h("dl", {}, i.components.flatMap(c => [
+  const spacer = h("span", { style: "flex:1" });
+  const foot = i.id
+    ? [i.hidden ? h("button", { onclick: guard(async () => { await api("POST", `/api/equipment/${i.id}/restore`); dlg.close(); await loadMeta(); equipmentView(); }) }, "Restore")
+      : h("button", { class: "danger", onclick: guard(() => removeEquipment(i)) }, "Remove"),
+      spacer, h("button", { onclick: guard(() => equipmentForm(i, null, equipmentView)) }, "Edit"),
+      !i.hidden && h("button", { class: "primary", onclick: () => openForm("changes", null, refreshView, { equipment: i.name,
+        location: i.location || "", from_version: (i.last_change && i.last_change.to_version) || "" }) }, "＋ Log a change")]
+    : [h("button", { onclick: guard(() => equipmentForm(null, { name: i.name }, equipmentView)) }, "Add to equipment list"), spacer,
+      h("button", { class: "primary", onclick: () => openForm("changes", null, refreshView, { equipment: i.name }) }, "＋ Log a change")];
+  showDialog(i.name + (i.hidden ? " (removed)" : ""), [
+    h("dl", {}, [["Location", i.location], ["Vendor", i.vendor], ["Model", i.model], ["IP address", i.ip], ["Serial", i.serial]].filter(x => x[1]).flatMap(([k, v]) => [h("dt", {}, k), h("dd", {}, v)])),
+    i.components.length ? [h("h2", {}, i.source === "manual" ? "Version" : "Versions reported by inventory"), h("dl", {}, i.components.flatMap(c => [
       h("dt", {}, c.label), h("dd", {}, h("span", { class: "ver" }, `SW ${c.sw || "—"}`), c.hw ? h("span", { class: "muted" }, `  ·  HW ${c.hw}`) : "")]))] : null,
     h("h2", {}, `Logged changes (${changes.length})`),
     changes.length ? table("changes", changes, COLS.changes.slice(0, 7).filter(c => c[0] !== "Equipment" && c[0] !== "Location"))
       : h("p", { class: "muted" }, "Nothing logged for this equipment yet."),
-  ], [h("button", { class: "primary", onclick: () => openForm("changes", null, refreshView, { equipment: i.name,
-    from_version: (i.last_change && i.last_change.to_version) || "" }) }, "＋ Log a change")]);
+  ], foot);
 }
 
-// ---------------------------------------------------------------- lists settings
+// ---------------------------------------------------------------- pick-lists (locations / engineers / vendors)
+async function renameListItem(kind, name) {
+  const n = await usageOf(kind, name);
+  const input = h("input", { value: name, style: "width:100%" });
+  const upd = h("input", { type: "checkbox" }); upd.checked = true;
+  const save = h("button", { class: "primary" }, "Rename");
+  save.addEventListener("click", guard(async () => {
+    if (!input.value.trim()) throw new Error("Name can't be empty");
+    const res = await api("PUT", `/api/lists/${kind}/${encodeURIComponent(name)}`, { name: input.value, update_records: upd.checked });
+    dlg.close(); await loadMeta(); toast(res.records_updated ? `Renamed. ${records(res.records_updated)} updated.` : "Renamed", true); settingsView();
+  }));
+  showDialog(`Rename “${name}”`, [
+    h("p", {}, input),
+    n > 0 ? h("label", { style: "display:flex;gap:8px;align-items:center" }, upd,
+      `Also rename it in the ${records(n)} using it (each gets a line in its edit history)`)
+      : h("p", { class: "muted" }, "No existing records use this name."),
+    n > 0 && h("p", { class: "muted" }, "Untick to change only the pick-list: old records keep the old spelling. Notes keep the name they were written under."),
+  ], [h("button", { onclick: () => dlg.close() }, "Cancel"), save]);
+  input.focus(); input.select();
+}
+
 async function settingsView() {
   const section = (kind, title, hint) => {
     const input = h("input", { placeholder: "Add new…" });
     const chips = h("div", { class: "chips" }, META.lists[kind].map(n => h("span", { class: "chip" }, n,
-      h("button", { title: "Remove from pick-list (existing records are not changed)", onclick: guard(async () => {
+      h("button", { title: "Rename", onclick: guard(() => renameListItem(kind, n)) }, "✎"),
+      h("button", { title: "Remove from pick-list", onclick: guard(async () => {
+        const c = await usageOf(kind, n);
+        if (!confirm(`Remove “${n}” from the pick-list?\n\n${c ? records(c) + " use it and keep the name as written." : "No records use it."}`)) return;
         await api("DELETE", `/api/lists/${kind}/${encodeURIComponent(n)}`); await loadMeta(); settingsView();
       }) }, "✕"))));
     const add = guard(async () => {
@@ -500,7 +615,7 @@ async function settingsView() {
       h("div", { class: "combo", style: "max-width:380px" }, input, h("button", { onclick: add, style: "flex:0" }, "Add")));
   };
   view.replaceChildren(
-    h("div", { class: "bar" }, h("h1", {}, "Pick-lists")),
+    h("div", { class: "bar" }, h("h1", {}, "Pick-lists"), h("span", { class: "muted" }, "Equipment is managed on the Equipment page.")),
     h("div", { class: "grid" },
       section("locations", "Locations", "Shown in every Location drop-down. New names typed on a form are added automatically."),
       section("engineers", "Engineers", "Used for Engineer / Owner / Authorized-by."),
@@ -512,13 +627,17 @@ let current = "";
 async function refreshView() { await route(); }
 async function route() {
   const r = (location.hash.replace(/^#\/?/, "") || "").split("?")[0];
+  // Old per-type tabs now live inside Activity; keep their bookmarks working.
+  if (ALL_KINDS.includes(r) || r === "timeline") {
+    filterState.activity = { ...defaultActivity(), types: ALL_KINDS.includes(r) ? [r] : [...ALL_KINDS] };
+    location.replace("#/activity"); return;
+  }
   current = r;
   document.querySelectorAll("#nav a").forEach(a => a.classList.toggle("on", a.dataset.r === r));
   try {
     if (!META) await loadMeta();
     if (r === "") await dashboardView();
-    else if (DEFS[r]) listView(r);
-    else if (r === "timeline") await timelineView();
+    else if (r === "activity") await activityView();
     else if (r === "equipment") await equipmentView();
     else if (r === "settings") await settingsView();
     else view.replaceChildren(h("div", { class: "empty" }, "Page not found."));

@@ -8,18 +8,17 @@ No internet access needed at runtime: no CDN assets, no external calls. Data liv
 
 | Page | Purpose |
 |---|---|
-| **Dashboard** | Waiting-on-vendor items, active issues, vendor sessions currently open, recent changes |
-| **Changes** | When, location, equipment, change type, version *from → to*, engineer, ticket, summary, notes |
-| **Issues** | Title, status (Open / In Progress / Waiting on Vendor / Monitoring / Resolved), location, equipment, owner, vendor + vendor ticket #, "waiting since", notes |
-| **Vendor Access** | Vendor, technician, method (remote / on-site / phone), start/end, reason, who authorized/supervised it, location/system, ticket, link to an issue. Sessions with no end time show **IN PROGRESS** until ended |
-| **Timeline** | All of the above merged by date. Pick *"problem started around"* a date and a ± window to see everything that happened near it, optionally filtered by location/equipment |
-| **Equipment** | Every device from the imported Cerebrum inventory (model, IP, serial, software/hardware versions per component) next to its last logged change. Flags **⚠ check log** when the inventory reports versions that don't match the last logged change, a hint that a change was never written down. Click a device for its full change history |
-| **Lists** | Manage the Location / Engineer / Vendor pick-lists |
+| **Dashboard** (home) | Big buttons to **log a change**, **report an issue** or **log vendor access**; counts of unresolved issues / waiting on vendor / open vendor sessions (click one to see them); the waiting-on-vendor list, other active issues, open vendor sessions (with an *End session* button) and recent activity |
+| **Activity** | **Changes, issues and vendor access in one list**, newest first. Tick which types to show and filter by search text, status (e.g. *Waiting on Vendor*, *vendor sessions in progress*), location, equipment, person, vendor and dates. *Problem started around* + a ± window shows everything near the day a problem began. Per-type CSV export respects the filters. Create any record type from here too |
+| **Equipment** | Your equipment list: location, vendor, model, IP, serial, versions from the Cerebrum inventory, and the last logged change. **Add**, **edit** and **remove** items; flags **⚠ check log** when the inventory's versions don't match the last logged change (a hint that a change was never written down). Click a device for its change history |
+| **Lists** | Manage the Location / Engineer / Vendor pick-lists: add, **rename** (optionally rewriting existing records) or remove |
 
 Details:
 
 - **Locations, engineers and vendors** are drop-downs; choose **＋ Add new…** on any form to add one, and it joins the list automatically. Remove entries on the *Lists* page (existing records keep their text).
-- **Equipment** is free text with suggestions from the imported inventory plus anything already logged. Use the inventory names so the Equipment page and filters line up.
+- **Equipment** is free text with suggestions from the equipment list plus anything already logged. Each item can carry a **Vendor** and **Location**: typing a new one adds it to the Vendor / Location pick-list, and picking that equipment on a change, issue or vendor-access form pre-fills its location and vendor.
+- **Editing equipment**: add items by hand (e.g. systems the inventory doesn't cover), edit name/model/IP/serial/vendor/location, or remove them. Renaming can also rename the item in existing records (each record's edit history notes it). **Remove** hides the item, keeps all past records, and a re-import won't bring it back (*Show → Removed* to restore). Hand-edited fields survive re-imports; only version numbers refresh.
+- **Renaming a pick-list entry** (Lists page) can likewise update existing records; untick to change only the list. Equipment's own vendor/location always follows a rename.
 - **Cerebrum inventory import**: on the *Equipment* page, **Import Cerebrum inventory…** takes the XML device inventory export (UTF-16, `<Frame>` per device, slot 0 = base unit, slots 1+ = modules). It is safe to re-import any time: new devices are added, changed ones updated, and the result lists every component whose **software version changed since the previous import** with a *Log change* button that pre-fills the change form. Suggested routine: re-import after each maintenance window.
 - On the **New change** form, picking a device shows the versions the inventory reports as buttons; click one to fill *Version from*.
 - **Notes**: every change, issue and vendor session has an append-only notes thread. Changing an issue's status adds a system note automatically.
@@ -63,7 +62,7 @@ DATA_DIR=./data .venv/bin/python -m app.server    # http://localhost:8080
 ## Layout
 
 ```
-app/server.py          Flask API + SQLite schema (waitress serves it)
+app/server.py          Flask API + SQLite schema (waitress serves it); older databases are migrated automatically on start
 app/static/            index.html, app.js, style.css (no build step, no dependencies)
 Dockerfile, docker-compose.yml, requirements.txt, seed.example.json
 ```

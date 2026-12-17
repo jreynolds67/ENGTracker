@@ -52,8 +52,16 @@ KINDS = {
         when="start_at",
     ),
 }
-NOTE_PARENTS = {"changes": "changes", "issues": "issues", "access": "vendor_access"}
 LIST_KINDS = {"locations": "location", "engineers": "engineer", "vendors": "vendor"}
+# The "who" column of each record type, for the combined Activity view's Person filter.
+PERSON_COL = {"changes": "engineer", "issues": "owner", "access": "authorized_by"}
+# Where each pick-list's names appear in records (used by rename, and to show usage counts).
+EQUIPMENT_FIELDS = [("changes", "equipment"), ("issues", "equipment"), ("access", "equipment")]
+LIST_RECORD_FIELDS = {
+    "locations": [("changes", "location"), ("issues", "location"), ("access", "location")],
+    "engineers": [("changes", "engineer"), ("issues", "owner"), ("access", "authorized_by")],
+    "vendors": [("issues", "vendor"), ("access", "vendor")],
+}
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT);
@@ -80,7 +88,11 @@ CREATE TABLE IF NOT EXISTS vendor_access (
 CREATE TABLE IF NOT EXISTS equipment (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     name TEXT NOT NULL UNIQUE COLLATE NOCASE, model TEXT, ip TEXT, serial TEXT, product_code TEXT,
+    vendor TEXT, location TEXT,          -- user-managed; imports never touch them
     components TEXT NOT NULL DEFAULT '[]', source TEXT NOT NULL DEFAULT 'inventory',
+    hidden INTEGER NOT NULL DEFAULT 0,   -- removed by a user; imports must not bring it back
+    inv_key TEXT,                        -- the inventory's own device name, so renames survive re-import
+    edited INTEGER NOT NULL DEFAULT 0,   -- hand-edited: imports refresh versions only
     updated_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS notes (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -125,6 +137,13 @@ def init_db():
     conn = sqlite3.connect(DB_PATH)
     conn.execute("PRAGMA journal_mode=WAL")
     conn.executescript(SCHEMA)
+    # Databases created before equipment editing existed lack these columns.
+    have = {r[1] for r in conn.execute("PRAGMA table_info(equipment)")}
+    for col, ddl in (("hidden", "INTEGER NOT NULL DEFAULT 0"), ("inv_key", "TEXT"), ("edited", "INTEGER NOT NULL DEFAULT 0"),
+                     ("vendor", "TEXT"), ("location", "TEXT")):
+        if col not in have:
+            conn.execute(f"ALTER TABLE equipment ADD COLUMN {col} {ddl}")
+    conn.execute("UPDATE equipment SET inv_key = name WHERE inv_key IS NULL AND source = 'inventory'")
     if not conn.execute("SELECT 1 FROM meta WHERE k='seeded'").fetchone():
         seed = DEFAULT_SEED
         if os.path.exists(SEED_PATH):
@@ -203,6 +222,10 @@ def build_where(kind, args):
         if val and field in cfg["cols"]:
             where.append(f"{field} = ? COLLATE NOCASE")
             params.append(val)
+    person = clean(args.get("person"))
+    if person:
+        where.append(f"{PERSON_COL[kind]} = ? COLLATE NOCASE")
+        params.append(person)
     frm, to = clean(args.get("from")), clean(args.get("to"))
     if frm:
         where.append(f"{cfg['when']} >= ?")
@@ -259,10 +282,13 @@ def meta():
              UNION SELECT equipment AS name FROM changes WHERE deleted=0
              UNION SELECT equipment AS name FROM issues WHERE deleted=0
              UNION SELECT equipment AS name FROM vendor_access WHERE deleted=0)
-           WHERE name IS NOT NULL AND name != '' GROUP BY name COLLATE NOCASE ORDER BY name COLLATE NOCASE""")]
+           WHERE name IS NOT NULL AND name != ''
+             AND lower(name) NOT IN (SELECT lower(name) FROM equipment WHERE hidden=1)
+           GROUP BY name COLLATE NOCASE ORDER BY name COLLATE NOCASE""")]
     # known component versions per device, used by the change form to suggest "version from"
-    info = {r["name"]: {"model": r["model"], "components": json.loads(r["components"])}
-            for r in d.execute("SELECT name, model, components FROM equipment")}
+    info = {r["name"]: {"model": r["model"], "vendor": r["vendor"], "location": r["location"],
+                        "components": json.loads(r["components"])}
+            for r in d.execute("SELECT name, model, vendor, location, components FROM equipment WHERE hidden=0")}
     return jsonify(lists=lists, equipment=equipment, equipment_info=info, issue_statuses=ISSUE_STATUSES,
                    change_types=CHANGE_TYPES, access_methods=ACCESS_METHODS, now=now())
 
@@ -287,6 +313,54 @@ def list_remove(kind, name):
     db().execute("DELETE FROM lists WHERE kind=? AND name=?", (kind, name))
     db().commit()
     return jsonify(ok=True)
+
+
+def rename_value(old, new, fields):
+    """Rewrite a name inside existing records, with an audit entry on each one. Returns how many changed."""
+    count = 0
+    for kind, col in fields:
+        table = KINDS[kind]["table"]
+        for r in db().execute(f"SELECT id FROM {table} WHERE deleted=0 AND {col} = ? COLLATE NOCASE", (old,)).fetchall():
+            db().execute(f"UPDATE {table} SET {col}=?, updated_at=? WHERE id=?", (new, stamp(), r["id"]))
+            audit(kind, r["id"], "update", {col: {"from": old, "to": new}})
+            count += 1
+    return count
+
+
+def usage_count(fields, name):
+    return sum(db().execute(f"SELECT COUNT(*) FROM {KINDS[k]['table']} WHERE deleted=0 AND {col} = ? COLLATE NOCASE",
+                            (name,)).fetchone()[0] for k, col in fields)
+
+
+@app.get("/api/usage/<what>/<path:name>")
+def usage(what, name):
+    """How many records use this location / engineer / vendor / equipment name (shown before rename/remove)."""
+    fields = EQUIPMENT_FIELDS if what == "equipment" else LIST_RECORD_FIELDS.get(what)
+    if fields is None:
+        abort(404)
+    return jsonify(count=usage_count(fields, name))
+
+
+@app.put("/api/lists/<kind>/<path:name>")
+def list_rename(kind, name):
+    """Rename a pick-list entry. With update_records, existing records are rewritten too (audited)."""
+    if kind not in LIST_KINDS:
+        abort(404)
+    data = request.get_json(silent=True) or {}
+    new = clean(data.get("name"))
+    if not new:
+        abort(400, "name required")
+    d = db()
+    if not d.execute("SELECT 1 FROM lists WHERE kind=? AND name=?", (kind, name)).fetchone():
+        abort(404)
+    d.execute("DELETE FROM lists WHERE kind=? AND name=?", (kind, name))
+    d.execute("INSERT OR IGNORE INTO lists (kind, name) VALUES (?, ?)", (kind, new))
+    updated = rename_value(name, new, LIST_RECORD_FIELDS[kind]) if data.get("update_records") and new != name else 0
+    if kind in ("locations", "vendors"):  # equipment's own vendor/location is current config, so it always follows
+        col = LIST_KINDS[kind]
+        d.execute(f"UPDATE equipment SET {col}=? WHERE {col} = ? COLLATE NOCASE", (new, name))
+    d.commit()
+    return jsonify(ok=True, records_updated=updated)
 
 
 # ---------------------------------------------------------------- generic CRUD
@@ -437,15 +511,35 @@ def dashboard():
 
 @app.get("/api/timeline")
 def timeline():
-    """Everything that happened in a window, across all three record types, newest first."""
+    """The combined Activity feed: changes, issues and vendor access merged, newest first.
+
+    `types` (comma list) picks record types. A filter that only makes sense for some types
+    (status/active -> issues, open -> vendor sessions, vendor -> issues + vendor access)
+    narrows the feed to those types rather than being silently ignored.
+    """
+    args = request.args
+    asked = [t for t in (args.get("types") or "").split(",") if t in KINDS] or list(KINDS)
+    allowed = set(KINDS)
+    if clean(args.get("status")) or args.get("active") == "1":
+        allowed &= {"issues"}
+    if args.get("open") == "1":
+        allowed &= {"access"}
+    if clean(args.get("vendor")):
+        allowed &= {"issues", "access"}
+    try:
+        limit = max(1, min(int(args.get("limit", 1000)), 5000))
+    except ValueError:
+        limit = 1000
     out = []
-    for kind in KINDS:
-        for r in fetch_list(kind, request.args):
+    for kind in asked:
+        if kind not in allowed:
+            continue
+        for r in fetch_list(kind, args):
             r["kind"] = kind
             r["when"] = r[KINDS[kind]["when"]]
             out.append(r)
     out.sort(key=lambda r: (r["when"], r["id"]), reverse=True)
-    return jsonify(out)
+    return jsonify(out[:limit])
 
 
 @app.get("/api/equipment")
@@ -469,8 +563,10 @@ def equipment_summary():
         comps = json.loads(r["components"]) if r else []
         inv_versions = {x["sw"] for x in comps if x.get("sw")}
         out.append({
+            "id": r and r["id"], "hidden": bool(r and r["hidden"]), "source": r and r["source"],
             "name": r["name"] if r else c["equipment"],
             "model": r and r["model"], "ip": r and r["ip"], "serial": r and r["serial"],
+            "vendor": r and r["vendor"], "location": r and r["location"],
             "components": comps, "in_inventory": bool(r),
             "last_change": c and {"id": c["id"], "when": c["occurred_at"], "from_version": c["from_version"],
                                   "to_version": c["to_version"], "engineer": c["engineer"], "location": c["location"]},
@@ -479,6 +575,76 @@ def equipment_summary():
         })
     imp = d.execute("SELECT v FROM meta WHERE k='inventory_import'").fetchone()
     return jsonify(items=out, last_import=json.loads(imp["v"]) if imp else None)
+
+
+def read_equipment(data):
+    name = clean(data.get("name"))
+    if not name:
+        abort(400, "name required")
+    vals = {"name": name, "model": clean(data.get("model")), "ip": clean(data.get("ip")), "serial": clean(data.get("serial")),
+            "vendor": clean(data.get("vendor")), "location": clean(data.get("location"))}
+    return vals, clean(data.get("sw_version"))
+
+
+def manual_components(sw):
+    return json.dumps([{"slot": 0, "label": "Software", "type": None, "sw": sw, "hw": None}] if sw else [])
+
+
+@app.post("/api/equipment")
+def equipment_create():
+    """Add equipment by hand (things the Cerebrum inventory doesn't know about)."""
+    v, sw = read_equipment(request.get_json(silent=True) or {})
+    try:
+        cur = db().execute(
+            "INSERT INTO equipment (name, model, ip, serial, vendor, location, components, source, edited, updated_at) VALUES (?,?,?,?,?,?,?,'manual',1,?)",
+            (v["name"], v["model"], v["ip"], v["serial"], v["vendor"], v["location"], manual_components(sw), stamp()))
+    except sqlite3.IntegrityError:
+        abort(400, f'"{v["name"]}" already exists (it may be in the removed list)')
+    remember_list_values("equipment", v)  # a new vendor/location joins the pick-lists
+    db().commit()
+    return jsonify(id=cur.lastrowid), 201
+
+
+@app.put("/api/equipment/<int:eid>")
+def equipment_update(eid):
+    """Edit name / model / IP / serial. Renaming can also rewrite existing records (audited)."""
+    d = db()
+    row = d.execute("SELECT * FROM equipment WHERE id=?", (eid,)).fetchone()
+    if not row:
+        abort(404)
+    data = request.get_json(silent=True) or {}
+    v, sw = read_equipment(data)
+    name = v["name"]
+    comps = manual_components(sw) if row["source"] == "manual" else row["components"]
+    try:
+        d.execute("UPDATE equipment SET name=?, model=?, ip=?, serial=?, vendor=?, location=?, components=?, edited=1, updated_at=? WHERE id=?",
+                  (name, v["model"], v["ip"], v["serial"], v["vendor"], v["location"], comps, stamp(), eid))
+    except sqlite3.IntegrityError:
+        abort(400, f'"{name}" already exists')
+    remember_list_values("equipment", v)
+    updated = 0
+    if name != row["name"] and data.get("update_records"):
+        updated = rename_value(row["name"], name, EQUIPMENT_FIELDS)
+    d.commit()
+    return jsonify(ok=True, records_updated=updated)
+
+
+@app.delete("/api/equipment/<int:eid>")
+def equipment_remove(eid):
+    """Remove from the equipment list. The row is kept (hidden) so a re-import doesn't bring it back,
+    and past changes/issues that mention it are untouched."""
+    if not db().execute("UPDATE equipment SET hidden=1, updated_at=? WHERE id=?", (stamp(), eid)).rowcount:
+        abort(404)
+    db().commit()
+    return jsonify(ok=True)
+
+
+@app.post("/api/equipment/<int:eid>/restore")
+def equipment_restore(eid):
+    if not db().execute("UPDATE equipment SET hidden=0, updated_at=? WHERE id=?", (stamp(), eid)).rowcount:
+        abort(404)
+    db().commit()
+    return jsonify(ok=True)
 
 
 def parse_inventory(data):
@@ -532,19 +698,24 @@ def inventory_import():
     except Exception as exc:  # malformed XML, wrong file type, bad encoding
         abort(400, f"Could not read inventory file: {exc}")
     d = db()
-    added = updated = unchanged = 0
+    added = updated = unchanged = skipped_removed = 0
     version_changes = []
     seen = set()
     for dev in devices:
         if dev["name"].lower() in seen:
             continue  # same device name in two frames: keep the first
         seen.add(dev["name"].lower())
-        old = d.execute("SELECT * FROM equipment WHERE name=?", (dev["name"],)).fetchone()
+        # Match on the inventory's own name first so a renamed device isn't re-added as a duplicate.
+        old = d.execute("SELECT * FROM equipment WHERE inv_key = ? COLLATE NOCASE", (dev["name"],)).fetchone() \
+            or d.execute("SELECT * FROM equipment WHERE name = ? COLLATE NOCASE", (dev["name"],)).fetchone()
         comps_json = json.dumps(dev["components"])
         if not old:
-            d.execute("INSERT INTO equipment (name, model, ip, serial, product_code, components, updated_at) VALUES (?,?,?,?,?,?,?)",
-                      (dev["name"], dev["model"], dev["ip"], dev["serial"], dev["product_code"], comps_json, stamp()))
+            d.execute("INSERT INTO equipment (name, inv_key, model, ip, serial, product_code, components, updated_at) VALUES (?,?,?,?,?,?,?,?)",
+                      (dev["name"], dev["name"], dev["model"], dev["ip"], dev["serial"], dev["product_code"], comps_json, stamp()))
             added += 1
+            continue
+        if old["hidden"]:
+            skipped_removed += 1  # the user removed this device; don't resurrect it
             continue
         old_sw = {(x["slot"], x["label"]): x.get("sw") for x in json.loads(old["components"])}
         for x in dev["components"]:
@@ -552,7 +723,14 @@ def inventory_import():
             if prev and x.get("sw") and prev != x["sw"]:
                 version_changes.append({"name": dev["name"], "component": x["label"], "from": prev, "to": x["sw"]})
         new_vals = (dev["model"], dev["ip"], dev["serial"], dev["product_code"], comps_json)
-        if new_vals == (old["model"], old["ip"], old["serial"], old["product_code"], old["components"]):
+        if old["edited"]:
+            # name/model/IP/serial were edited by hand: keep them, refresh versions only
+            if comps_json == old["components"]:
+                unchanged += 1
+            else:
+                d.execute("UPDATE equipment SET components=?, updated_at=? WHERE id=?", (comps_json, stamp(), old["id"]))
+                updated += 1
+        elif new_vals == (old["model"], old["ip"], old["serial"], old["product_code"], old["components"]):
             unchanged += 1
         else:
             d.execute("UPDATE equipment SET model=?, ip=?, serial=?, product_code=?, components=?, updated_at=? WHERE id=?",
@@ -561,7 +739,8 @@ def inventory_import():
     summary = {"at": stamp(), "file_time": file_time, "devices": len(seen)}
     d.execute("INSERT OR REPLACE INTO meta (k, v) VALUES ('inventory_import', ?)", (json.dumps(summary),))
     d.commit()
-    return jsonify(added=added, updated=updated, unchanged=unchanged, version_changes=version_changes, **summary)
+    return jsonify(added=added, updated=updated, unchanged=unchanged, skipped_removed=skipped_removed,
+                   version_changes=version_changes, **summary)
 
 
 @app.get("/api/export/<kind>.csv")
