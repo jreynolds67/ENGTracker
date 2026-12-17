@@ -1,0 +1,5 @@
+{
+  "locations": ["Master Control", "Machine Room", "Control Room 1", "Control Room 2", "Studio A"],
+  "engineers": ["First Last", "First Last"],
+  "vendors": ["Evertz", "Grass Valley", "Imagine Communications"]
+}

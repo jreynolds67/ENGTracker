@@ -1,0 +1,14 @@
+services:
+  eng-tracker:
+    build: .
+    container_name: eng-tracker
+    restart: unless-stopped
+    ports:
+      - "8080:8080"          # change the left number if 8080 is taken on the host
+    environment:
+      TZ: America/New_York   # set to the facility's timezone: all timestamps use it
+    volumes:
+      - eng-tracker-data:/data   # SQLite database lives here; back this up
+
+volumes:
+  eng-tracker-data:
