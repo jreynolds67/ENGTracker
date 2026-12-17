@@ -1,14 +1,44 @@
+# Deploy this stack in Portainer (Stacks -> Add stack -> Repository).
+# The web UI is at http://10.10.251.98 (port 80, no port number needed).
 services:
   eng-tracker:
     build: .
     container_name: eng-tracker
     restart: unless-stopped
-    ports:
-      - "8080:8080"          # change the left number if 8080 is taken on the host
+    # Bound the container log (Docker keeps it forever by default).
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
     environment:
-      TZ: America/New_York   # set to the facility's timezone: all timestamps use it
+      # Facility timezone: every logged timestamp uses it.
+      TZ: America/New_York
+      # Serve on port 80 so the URL needs no port. The container has its own
+      # LAN address on the ipvlan network, so there is no `ports:` mapping.
+      PORT: "80"
+    sysctls:
+      # Lets a non-root user bind port 80 if the image is ever changed to run as one.
+      net.ipv4.ip_unprivileged_port_start: 0
+    networks:
+      # Joins the existing Companion ipvlan network (only one ipvlan network
+      # can use eth0). Note: the Docker host itself cannot reach ipvlan
+      # containers; use any other machine on the LAN.
+      companion_net:
+        ipv4_address: 10.10.251.98
     volumes:
-      - eng-tracker-data:/data   # SQLite database lives here; back this up
+      # SQLite database (/data/tracker.db). Back this volume up.
+      - eng_tracker_data:/data
+
+networks:
+  companion_net:
+    # Created by the Companion stack (ipvlan, parent eth0, 10.10.251.0/24).
+    # Set COMPANION_NETWORK to its full Docker name if it differs.
+    external: true
+    name: ${COMPANION_NETWORK:-companion_companion_net}
 
 volumes:
-  eng-tracker-data:
+  eng_tracker_data:
+    # Full Docker name, pinned so renaming or recreating the stack keeps the
+    # data instead of starting from an empty volume.
+    name: eng-tracker-data

@@ -30,8 +30,10 @@ Details:
 ## Deploy with Portainer
 
 1. In Portainer: **Stacks → Add stack → Repository** (or Web editor and paste `docker-compose.yml`), pointing at this repo, compose path `docker-compose.yml`.
-2. Edit `TZ` in `docker-compose.yml` to your timezone (e.g. `America/Chicago`) and the host port if 8080 is in use.
-3. Deploy, then browse to `http://<docker-host>:8080`.
+2. Edit `TZ` in `docker-compose.yml` if the facility isn't on Eastern time.
+3. Deploy, then browse to `http://10.10.251.98`.
+
+The container joins the existing Companion **ipvlan** network (`companion_companion_net`, 10.10.251.0/24) with a fixed IP, like LiveScheduleSheets, so it serves on port 80 with no port mapping. Set the `COMPANION_NETWORK` stack variable if that network's Docker name differs. The Docker host itself can't reach ipvlan containers; use another machine on the LAN. For plain Docker without that network, remove the `networks:` blocks, drop `PORT: "80"` and add `ports: ["8080:8080"]`.
 
 The build step runs `pip install flask waitress`, so the **build** needs access to PyPI (or a mirror) once; **runtime** needs no internet.
 
