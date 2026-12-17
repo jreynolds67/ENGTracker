@@ -491,6 +491,8 @@ function showHelp() {
     ["Go to", [["D  A  E  L", "Dashboard / Activity / Equipment / Lists"], ["/", "search this page"], ["J K or ↓ ↑", "move through rows"], ["Enter", "open the focused row"],
       ["N", "new item on this page"], ["Esc", "close a dialog, or leave the field you're typing in"], ["?", "this help"]]],
     ["Inside a record or equipment dialog", [["E", "edit"], ["N", "add a note (Ctrl+Enter sends it)"], ["X", "end vendor session"], ["C", "log a change for this equipment"], ["R", "remove / restore equipment"]]],
+    ["Equipment page (bulk edit)", [["Space", "tick / untick the focused row"], ["Ctrl+A", "tick everything currently shown (search first to narrow it)"],
+      ["B", "set location / vendor on the ticked rows"], ["R", "remove (or restore) the ticked rows"], ["Esc", "clear the selection"]]],
     ["Dashboard rows", [["Enter", "open"], ["X", "end the focused vendor session"]]],
   ];
   showDialog("Keyboard shortcuts", sections.map(([t, rows]) => [h("h2", { style: "margin-top:14px" }, t),
@@ -531,7 +533,12 @@ document.addEventListener("keydown", e => {
     if (n !== undefined) { e.preventDefault(); openQuick(QUICK[n][0]); return; }
     if (e.code === "KeyZ") { e.preventDefault(); guard(undoLast)(); return; }
   }
-  if (e.key === "Escape") { if (!dlg.open && isTyping(e.target)) { e.preventDefault(); e.target.blur(); } return; }
+  if (e.key === "Escape") {
+    if (!dlg.open && isTyping(e.target)) { e.preventDefault(); e.target.blur(); }
+    else if (!dlg.open && pageKeys.escape && pageKeys.escape()) e.preventDefault();
+    return;
+  }
+  if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === "a" && !dlg.open && !isTyping(e.target) && pageKeys["ctrl+a"]) { e.preventDefault(); pageKeys["ctrl+a"](); return; }
   if (e.ctrlKey || e.metaKey || e.altKey || isTyping(e.target)) return;
   const k = e.key.length === 1 ? e.key.toLowerCase() : e.key;
   if (k === "ArrowDown" || k === "j") { if (moveRow(1)) e.preventDefault(); return; }
@@ -787,6 +794,49 @@ async function equipmentView() {
   const show = h("select", {}, [["", "All equipment"], ["differs", "Inventory ≠ last logged change"], ["logged", "Has logged changes"],
     ["unlogged", "Never logged"], ["removed", "Removed"]].map(([v, t]) => h("option", { value: v }, t)));
   show.value = st.show;
+  const sel = new Set();                       // ids ticked for bulk edit (survives searching, cleared on save)
+  let visible = [];
+  const bar = h("div", { class: "selbar", hidden: true });
+  const paintBar = () => {
+    bar.hidden = !sel.size;
+    const removed = show.value === "removed";
+    bar.replaceChildren(h("b", {}, `${sel.size} selected`), h("button", { class: "small primary", onclick: bulkEdit }, "Set location / vendor ", kb("B")),
+      h("button", { class: removed ? "small" : "small danger", onclick: bulkRemove }, (removed ? "Restore " : "Remove "), kb("R")),
+      h("button", { class: "small", onclick: clearSel }, "Clear ", kb("Esc")), h("span", { class: "muted" }, "Space ticks a row · Ctrl+A ticks all shown"));
+  };
+  const mark = (tr, id) => { const on = sel.has(id); tr.classList.toggle("sel", on); tr.firstChild.firstChild.textContent = on ? "☑" : "☐"; };
+  const toggle = (tr, id) => { sel.has(id) ? sel.delete(id) : sel.add(id); mark(tr, id); paintBar(); };
+  const clearSel = () => { sel.clear(); results.querySelectorAll("tbody tr").forEach(tr => tr.classList.remove("sel")); results.querySelectorAll(".chk").forEach(c => (c.textContent = "☐")); paintBar(); return true; };
+  const selectAll = () => {
+    const ids = visible.filter(i => i.id).map(i => i.id), all = ids.every(id => sel.has(id));
+    ids.forEach(id => (all ? sel.delete(id) : sel.add(id)));
+    results.querySelectorAll("tbody tr").forEach((tr, n) => visible[n].id && mark(tr, visible[n].id)); paintBar();
+  };
+  const bulkEdit = () => {
+    if (!sel.size) return;
+    const vendor = widget("list:vendors", "vendor", ""), location = widget("list:locations", "location", "");
+    const names = items.filter(i => sel.has(i.id)).map(i => i.name);
+    const apply = h("button", { class: "primary" }, `Apply to ${sel.size} item${sel.size === 1 ? "" : "s"} `, kb("Enter"));
+    apply.addEventListener("click", guard(async () => {
+      const body = { ids: [...sel], action: "set", vendor: vendor.getValue(), location: location.getValue() };
+      if (!body.vendor && !body.location) throw new Error("Fill in a location and/or a vendor");
+      const r = await api("POST", "/api/equipment/bulk", body);
+      dlg.close(); await loadMeta(); toast(`Updated ${r.updated} item${r.updated === 1 ? "" : "s"}`, true); equipmentView();
+    }));
+    showDialog(`Set location / vendor on ${sel.size} item${sel.size === 1 ? "" : "s"}`, [
+      h("p", { class: "muted" }, "Leave a field blank to keep each item's current value."),
+      h("div", { class: "form" }, h("label", {}, h("span", {}, "Location"), location), h("label", {}, h("span", {}, "Vendor"), vendor)),
+      h("p", { class: "muted", style: "margin-top:12px" }, names.slice(0, 8).join(", ") + (names.length > 8 ? ` … and ${names.length - 8} more` : ""))],
+      [h("button", { onclick: () => dlg.close() }, "Cancel"), apply], { submitOnEnter: true, focus: () => location.focusEl.focus() });
+  };
+  const bulkRemove = guard(async () => {
+    if (!sel.size) return;
+    const restore = show.value === "removed", n = sel.size;
+    if (!confirm(`${restore ? "Restore" : "Remove"} ${n} item${n === 1 ? "" : "s"} ${restore ? "to" : "from"} the equipment list?`
+      + (restore ? "" : "\n\nPast records that mention them are kept, and re-importing won't bring them back. Restore them from Show → Removed."))) return;
+    await api("POST", "/api/equipment/bulk", { ids: [...sel], action: restore ? "restore" : "remove" });
+    await loadMeta(); toast(`${restore ? "Restored" : "Removed"} ${n}`, true); equipmentView();
+  });
   const render = () => {
     Object.assign(st, { q: q.value, show: show.value });
     const needle = q.value.trim().toLowerCase();
@@ -794,9 +844,11 @@ async function equipmentView() {
     const rows = pool.filter(i =>
       (!needle || [i.name, i.model, i.ip, i.serial, i.vendor, i.location].some(x => (x || "").toLowerCase().includes(needle))) &&
       (!show.value || show.value === "removed" || (show.value === "differs" ? i.differs : show.value === "logged" ? i.change_count > 0 : i.change_count === 0)));
+    visible = rows;
     results.replaceChildren(rows.length ? h("div", { class: "tablewrap" }, h("table", {},
-      h("thead", {}, h("tr", {}, ["Equipment", "Location", "Vendor", "Model", "IP", "Serial", "Versions (inventory)", "Last logged change", ""].map(t => h("th", {}, t)))),
+      h("thead", {}, h("tr", {}, ["", "Equipment", "Location", "Vendor", "Model", "IP", "Serial", "Versions (inventory)", "Last logged change", ""].map(t => h("th", {}, t)))),
       h("tbody", {}, rows.map(i => h("tr", {},
+        h("td", { class: "chkcell" }, h("span", { class: "chk", title: "Select for bulk edit (Space)" }, "☐")),
         h("td", {}, i.name, !i.id ? h("div", { class: "muted" }, "only in logged records") : i.source === "manual" ? h("div", { class: "muted" }, "added manually") : null),
         h("td", {}, i.location), h("td", {}, i.vendor), h("td", {}, i.model), h("td", { class: "ver" }, i.ip), h("td", { class: "ver" }, i.serial), h("td", {}, compChips(i.components)),
         h("td", {}, i.last_change ? [h("span", { class: "ver" }, `${i.last_change.from_version || "?"} → ${i.last_change.to_version || "?"}`),
@@ -804,7 +856,17 @@ async function equipmentView() {
         h("td", {}, i.differs && h("span", { class: "badge b-warn", title: "The last logged version isn't one the inventory reports. A change may be missing from the log." }, "⚠ check log")))))))
       : h("div", { class: "card empty" }, show.value === "removed" ? "No removed equipment." : items.length ? "No equipment matches."
         : "No equipment yet. Import a Cerebrum inventory file or add equipment by hand."));
-    results.querySelectorAll("tbody tr").forEach((tr, n) => activatable(tr, () => equipmentDetail(rows[n])));
+    results.querySelectorAll("tbody tr").forEach((tr, n) => {
+      const it = rows[n];
+      activatable(tr, () => equipmentDetail(it));
+      if (!it.id) return;
+      mark(tr, it.id);
+      tr.querySelector(".chk").addEventListener("click", e => { e.stopPropagation(); toggle(tr, it.id); });
+      tr.addEventListener("keydown", e => {            // Space ticks the row instead of opening it
+        if (e.target === tr && e.key === " ") { e.preventDefault(); e.stopImmediatePropagation(); toggle(tr, it.id); }
+      }, true);
+    });
+    paintBar();
   };
   q.addEventListener("input", render); show.addEventListener("change", render);
 
@@ -818,12 +880,16 @@ async function equipmentView() {
   }));
   const stamp = last_import ? `Inventory last imported ${fmt(last_import.at)} (file generated ${last_import.file_time}).` : "No inventory imported yet.";
   pageKeys.n = () => equipmentForm(null, null, equipmentView);
+  pageKeys.b = () => (sel.size ? bulkEdit() : toast("Tick some rows first (Space), or Ctrl+A for all shown"));
+  pageKeys.r = () => sel.size && bulkRemove();
+  pageKeys["ctrl+a"] = selectAll;
+  pageKeys.escape = () => sel.size > 0 && clearSel();
   view.replaceChildren(
     h("div", { class: "bar" }, h("h1", {}, "Equipment"), h("span", { class: "muted" }, stamp), h("span", { class: "grow" }),
       h("button", { onclick: () => file.click() }, "⬆ Import Cerebrum inventory…"), file,
       h("button", { class: "primary", onclick: () => equipmentForm(null, null, equipmentView) }, "＋ Add equipment ", kb("N"))),
     h("div", { class: "filters" }, h("label", {}, "Search", q), h("label", {}, "Show", show)),
-    results);
+    bar, results);
   render();
 }
 

@@ -640,6 +640,36 @@ def equipment_update(eid):
     return jsonify(ok=True, records_updated=updated)
 
 
+@app.post("/api/equipment/bulk")
+def equipment_bulk():
+    """Apply one change to many equipment rows: set vendor and/or location (a missing or blank field is left
+    alone), or remove / restore them. Every row touched is written to the audit log."""
+    d = db()
+    data = request.get_json(silent=True) or {}
+    ids = [int(i) for i in data.get("ids") or [] if str(i).isdigit()]
+    if not ids:
+        abort(400, "no equipment selected")
+    action = data.get("action") or "set"
+    if action not in ("set", "remove", "restore"):
+        abort(400, "unknown action")
+    changes = {f: clean(data.get(f)) for f in ("vendor", "location") if clean(data.get(f))}
+    if action == "set" and not changes:
+        abort(400, "give a vendor and/or location to apply")
+    marks = ",".join("?" * len(ids))
+    rows = d.execute(f"SELECT id, name FROM equipment WHERE id IN ({marks})", ids).fetchall()
+    for r in rows:
+        if action == "set":
+            d.execute(f"UPDATE equipment SET {', '.join(f + '=?' for f in changes)}, edited=1, updated_at=? WHERE id=?",
+                      [*changes.values(), stamp(), r["id"]])
+        else:
+            d.execute("UPDATE equipment SET hidden=?, updated_at=? WHERE id=?", (1 if action == "remove" else 0, stamp(), r["id"]))
+        audit("equipment", r["id"], "bulk_" + action, {"name": r["name"], **changes})
+    if changes:
+        remember_list_values("equipment", changes)
+    d.commit()
+    return jsonify(ok=True, updated=len(rows))
+
+
 @app.delete("/api/equipment/<int:eid>")
 def equipment_remove(eid):
     """Remove from the equipment list. The row is kept (hidden) so a re-import doesn't bring it back,

@@ -45,6 +45,7 @@ Everything can be done without the mouse. The cursor is in the quick-entry card 
 | `J` `K` or arrows, `Enter` | Move through rows, open one |
 | `N` | New item on the page (equipment on the Equipment page) |
 | In a record: `E` edit, `N` note (Ctrl+Enter sends), `X` end vendor session; in equipment: `E` edit, `C` log change, `R` remove | |
+| Equipment page: `Space` tick a row, `Ctrl+A` tick all shown, `B` set location/vendor on ticked rows, `R` remove/restore them, `Esc` clear | Bulk configure, e.g. search `neuron-bridge`, Ctrl+A, B |
 | `?` | Show all shortcuts |
 | `Esc` | Close a dialog or leave the field |
 

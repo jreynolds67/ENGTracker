@@ -139,3 +139,11 @@ details.more { margin-top: 10px; }
 details.more > summary { cursor: pointer; color: var(--muted); font-size: 13px; padding: 4px 0; }
 details.more[open] > .form { margin-top: 8px; }
 @media (max-width: 900px) { .form.qf.compact { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+
+/* bulk selection on the Equipment page */
+.selbar { position: sticky; top: 0; z-index: 5; display: flex; align-items: center; gap: 10px; flex-wrap: wrap; padding: 8px 12px; margin-bottom: 10px;
+  background: var(--panel); border: 1px solid var(--accent); border-radius: 8px; box-shadow: 0 4px 14px rgba(0,0,0,.2); }
+.chkcell { width: 28px; padding-right: 0; }
+.chk { cursor: pointer; font-size: 16px; color: var(--muted); }
+tr.sel { background: var(--row-hover); }
+tr.sel .chk { color: var(--accent); }
