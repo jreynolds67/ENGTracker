@@ -186,13 +186,14 @@ function combo({ items, value = "", placeholder = "", flagNew = false, autoAccep
     if (e.key === "Escape" && open) { e.preventDefault(); e.stopPropagation(); return close(); }
     const take = open && active >= 0 && shown[active] && shown[active].value !== input.value;
     if (e.key === "Enter" && !e.shiftKey && !e.altKey) {
-      if (take) {
-        pick(shown[active]);
-        if (!e.ctrlKey && !e.metaKey) { e.preventDefault(); e.stopPropagation(); focusNext(input); }  // Enter = accept and move on
+      const plain = !e.ctrlKey && !e.metaKey;
+      if (open) {
+        // First Enter only settles the dropdown (accept the highlighted item, or just close it); it never submits.
+        if (active >= 0 && shown[active]) pick(shown[active]); else close();
+        if (plain) { e.preventDefault(); e.stopPropagation(); }   // a second Enter then saves the form
         return;  // Ctrl+Enter = accept, then let the form save
       }
-      if (open) close();
-      return;  // nothing to accept: Enter reaches the form, which saves
+      return;  // list already closed: Enter reaches the form, which saves
     }
     if (e.key === "Tab" && !e.altKey && !e.ctrlKey && !e.metaKey) { if (take && !e.shiftKey) pick(shown[active]); else if (open) close(); }
   });
