@@ -15,7 +15,7 @@ function h(tag, attrs, ...kids) {
     else if (k === "value") el.value = v;
     else el.setAttribute(k, v === true ? "" : v);
   }
-  for (const kid of kids.flat()) {
+  for (const kid of kids.flat(Infinity)) {
     if (kid == null || kid === false) continue;
     el.append(kid.nodeType ? kid : document.createTextNode(kid));
   }
@@ -151,7 +151,7 @@ function widget(type, key, val, opts, ctx) {
   i.getValue = () => i.value.trim(); return i;
 }
 
-function openForm(kind, rec, onDone) {
+function openForm(kind, rec, onDone, prefill = {}) {
   const def = DEFS[kind], editing = !!rec;
   const inputs = {}, labels = {};
   const form = h("div", { class: "form" });
@@ -161,13 +161,14 @@ function openForm(kind, rec, onDone) {
     for (const f of def.fields()) if (f[3] && f[3].showIf) labels[f[0]].hidden = !f[3].showIf(v);
   };
   for (const [key, label, type, o = {}] of def.fields()) {
-    const init = editing ? rec[key] : o.def;
+    const init = editing ? rec[key] : (key in prefill ? prefill[key] : o.def);
     const w = widget(type, key, init, o, {});
     inputs[key] = w;
     labels[key] = h("label", { class: o.full ? "full" : "" }, h("span", { class: o.req ? "req" : "" }, label), w);
     form.append(labels[key]);
     if (w.onChange) w.onChange(refresh);
   }
+  if (kind === "changes") attachVersionHints(inputs, labels);
   if (!editing) {
     inputs.note = widget("area", "note", "", {});
     form.append(h("label", { class: "full" }, h("span", {}, "Notes (optional — more can be added any time)"), inputs.note));
@@ -184,6 +185,29 @@ function openForm(kind, rec, onDone) {
     dlg.close(); await loadMeta(); toast("Saved", true); onDone && onDone();
   }));
   showDialog((editing ? "Edit " : "New ") + def.title.toLowerCase(), form, [h("button", { onclick: () => dlg.close() }, "Cancel"), save]);
+}
+
+// Case-insensitive lookup into the imported inventory for a typed/picked equipment name.
+function equipInfo(name) {
+  const n = (name || "").trim().toLowerCase();
+  const key = Object.keys(META.equipment_info || {}).find(k => k.toLowerCase() === n);
+  return key ? META.equipment_info[key] : null;
+}
+
+// Under the Equipment field on a change form: the versions the inventory reports, click to fill "Version from".
+function attachVersionHints(inputs, labels) {
+  const hint = h("span", { class: "muted", style: "display:flex;gap:6px;flex-wrap:wrap;align-items:center" });
+  labels.equipment.append(hint);
+  const update = () => {
+    const info = equipInfo(inputs.equipment.getValue());
+    const comps = info ? info.components.filter(c => c.sw) : [];
+    hint.replaceChildren(...(comps.length ? [h("span", {}, "Inventory shows:"), ...comps.map(c =>
+      h("button", { type: "button", class: "small", title: "Use as “Version from”", onclick: e => { e.preventDefault(); inputs.from_version.value = c.sw; } },
+        `${c.label} ${c.sw}`))] : []));
+  };
+  inputs.equipment.addEventListener("input", update);
+  inputs.equipment.addEventListener("change", update);
+  update();
 }
 
 function showDialog(title, body, foot) {
@@ -387,15 +411,76 @@ async function timelineView() {
 }
 
 // ---------------------------------------------------------------- equipment
+const compChips = comps => h("div", {}, comps.filter(c => c.sw).map(c => h("div", { class: "nowrap" }, `${c.label} `, h("span", { class: "ver" }, c.sw))));
+
 async function equipmentView() {
-  const rows = await api("GET", "/api/equipment");
+  const { items, last_import } = await api("GET", "/api/equipment");
+  const st = filterState.equipment ||= { q: "", show: "" };
+  const results = h("div");
+  const q = h("input", { type: "search", placeholder: "Search name, model, IP, serial…", value: st.q });
+  const show = h("select", {}, [["", "All equipment"], ["differs", "Inventory ≠ last logged change"], ["logged", "Has logged changes"], ["unlogged", "Never logged"]]
+    .map(([v, t]) => h("option", { value: v }, t)));
+  show.value = st.show;
+  const render = () => {
+    Object.assign(st, { q: q.value, show: show.value });
+    const needle = q.value.trim().toLowerCase();
+    const rows = items.filter(i =>
+      (!needle || [i.name, i.model, i.ip, i.serial].some(x => (x || "").toLowerCase().includes(needle))) &&
+      (!show.value || (show.value === "differs" ? i.differs : show.value === "logged" ? i.change_count > 0 : i.change_count === 0)));
+    results.replaceChildren(rows.length ? h("div", { class: "tablewrap" }, h("table", {},
+      h("thead", {}, h("tr", {}, ["Equipment", "Model", "IP", "Serial", "Versions (inventory)", "Last logged change", ""].map(t => h("th", {}, t)))),
+      h("tbody", {}, rows.map(i => h("tr", { onclick: () => equipmentDetail(i) },
+        h("td", {}, i.name, !i.in_inventory && h("div", { class: "muted" }, "not in inventory")), h("td", {}, i.model), h("td", { class: "ver" }, i.ip),
+        h("td", { class: "ver" }, i.serial), h("td", {}, compChips(i.components)),
+        h("td", {}, i.last_change ? [h("span", { class: "ver" }, `${i.last_change.from_version || "?"} → ${i.last_change.to_version || "?"}`),
+          h("div", { class: "muted nowrap" }, `${fmt(i.last_change.when)} · ${i.last_change.engineer}`)] : h("span", { class: "muted" }, "—")),
+        h("td", {}, i.differs && h("span", { class: "badge b-warn", title: "The last logged version isn't one the inventory reports. A change may be missing from the log." }, "⚠ check log")))))))
+      : h("div", { class: "card empty" }, items.length ? "No equipment matches." : "No equipment yet. Import a Cerebrum inventory file to pre-populate this list."));
+  };
+  q.addEventListener("input", render); show.addEventListener("change", render);
+
+  const file = h("input", { type: "file", accept: ".xml,text/xml", hidden: true });
+  file.addEventListener("change", guard(async () => {
+    const f = file.files[0]; if (!f) return;
+    const res = await fetch("/api/inventory/import", { method: "POST", body: await f.arrayBuffer() });
+    const data = await res.json(); file.value = "";
+    if (!res.ok) throw new Error(data.error || "Import failed");
+    await loadMeta(); importSummary(data); equipmentView();
+  }));
+  const stamp = last_import ? `Inventory last imported ${fmt(last_import.at)} (file generated ${last_import.file_time}).` : "No inventory imported yet.";
   view.replaceChildren(
-    h("div", { class: "bar" }, h("h1", {}, "Equipment — current versions"), h("span", { class: "muted" }, "Taken from the most recent logged change for each piece of equipment.")),
-    table(null, rows, [
-      ["Equipment", r => r.equipment], ["Location", r => r.location], ["Current version", r => h("span", { class: "ver" }, r.to_version || "—")],
-      ["Last changed", r => fmt(r.occurred_at), "nowrap"], ["By", r => r.engineer], ["Changes logged", r => r.change_count],
-    ]));
-  view.querySelectorAll("tbody tr").forEach((tr, i) => tr.onclick = guard(() => openDetail("changes", rows[i].id)));
+    h("div", { class: "bar" }, h("h1", {}, "Equipment"), h("span", { class: "muted" }, stamp), h("span", { class: "grow" }),
+      h("button", { onclick: () => file.click() }, "⬆ Import Cerebrum inventory…"), file),
+    h("div", { class: "filters" }, h("label", {}, "Search", q), h("label", {}, "Show", show)),
+    results);
+  render();
+}
+
+function importSummary(r) {
+  const vc = r.version_changes;
+  showDialog("Inventory imported", [
+    h("p", {}, `${r.devices} devices: ${r.added} added, ${r.updated} updated, ${r.unchanged} unchanged.`),
+    vc.length ? [h("h2", {}, `Versions that changed since the last import (${vc.length})`),
+      h("p", { class: "muted" }, "If these weren't logged yet, log them now while you remember who did it."),
+      h("table", {}, h("tbody", {}, vc.map(c => h("tr", {}, h("td", {}, c.name), h("td", {}, c.component),
+        h("td", { class: "ver" }, `${c.from} → ${c.to}`),
+        h("td", {}, h("button", { class: "small", onclick: () => openForm("changes", null, refreshView,
+          { equipment: c.name, from_version: c.from, to_version: c.to }) }, "Log change"))))))]
+      : h("p", { class: "muted" }, "No version changes compared with the previous import."),
+  ], [h("button", { class: "primary", onclick: () => dlg.close() }, "Done")]);
+}
+
+async function equipmentDetail(i) {
+  const changes = await api("GET", `/api/changes?${qs({ equipment: i.name })}`);
+  showDialog(i.name, [
+    h("dl", {}, [["Model", i.model], ["IP address", i.ip], ["Serial", i.serial]].filter(x => x[1]).flatMap(([k, v]) => [h("dt", {}, k), h("dd", {}, v)])),
+    i.components.length ? [h("h2", {}, "Versions reported by inventory"), h("dl", {}, i.components.flatMap(c => [
+      h("dt", {}, c.label), h("dd", {}, h("span", { class: "ver" }, `SW ${c.sw || "—"}`), c.hw ? h("span", { class: "muted" }, `  ·  HW ${c.hw}`) : "")]))] : null,
+    h("h2", {}, `Logged changes (${changes.length})`),
+    changes.length ? table("changes", changes, COLS.changes.slice(0, 7).filter(c => c[0] !== "Equipment" && c[0] !== "Location"))
+      : h("p", { class: "muted" }, "Nothing logged for this equipment yet."),
+  ], [h("button", { class: "primary", onclick: () => openForm("changes", null, refreshView, { equipment: i.name,
+    from_version: (i.last_change && i.last_change.to_version) || "" }) }, "＋ Log a change")]);
 }
 
 // ---------------------------------------------------------------- lists settings

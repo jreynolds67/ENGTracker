@@ -13,13 +13,15 @@ No internet access needed at runtime: no CDN assets, no external calls. Data liv
 | **Issues** | Title, status (Open / In Progress / Waiting on Vendor / Monitoring / Resolved), location, equipment, owner, vendor + vendor ticket #, "waiting since", notes |
 | **Vendor Access** | Vendor, technician, method (remote / on-site / phone), start/end, reason, who authorized/supervised it, location/system, ticket, link to an issue. Sessions with no end time show **IN PROGRESS** until ended |
 | **Timeline** | All of the above merged by date. Pick *"problem started around"* a date and a ± window to see everything that happened near it, optionally filtered by location/equipment |
-| **Equipment** | Current version per piece of equipment (from the latest logged change) |
+| **Equipment** | Every device from the imported Cerebrum inventory (model, IP, serial, software/hardware versions per component) next to its last logged change. Flags **⚠ check log** when the inventory reports versions that don't match the last logged change, a hint that a change was never written down. Click a device for its full change history |
 | **Lists** | Manage the Location / Engineer / Vendor pick-lists |
 
 Details:
 
 - **Locations, engineers and vendors** are drop-downs; choose **＋ Add new…** on any form to add one, and it joins the list automatically. Remove entries on the *Lists* page (existing records keep their text).
-- **Equipment** is free text with suggestions from what's already been logged. Use consistent names so the Equipment page and filters line up.
+- **Equipment** is free text with suggestions from the imported inventory plus anything already logged. Use the inventory names so the Equipment page and filters line up.
+- **Cerebrum inventory import**: on the *Equipment* page, **Import Cerebrum inventory…** takes the XML device inventory export (UTF-16, `<Frame>` per device, slot 0 = base unit, slots 1+ = modules). It is safe to re-import any time: new devices are added, changed ones updated, and the result lists every component whose **software version changed since the previous import** with a *Log change* button that pre-fills the change form. Suggested routine: re-import after each maintenance window.
+- On the **New change** form, picking a device shows the versions the inventory reports as buttons; click one to fill *Version from*.
 - **Notes**: every change, issue and vendor session has an append-only notes thread. Changing an issue's status adds a system note automatically.
 - **Audit trail**: editing records every field change with a timestamp (see *Edit history* in a record). Deleting is a soft delete: the record disappears from the app but a full copy stays in the database. This matters for the vendor access log.
 - **CSV export** on each list (respects current filters), notes included.
@@ -35,7 +37,7 @@ The build step runs `pip install flask waitress`, so the **build** needs access 
 
 ### Pre-populating lists
 
-On first start the lists get defaults (generic locations). To start with your real lists instead, copy `seed.example.json` to `seed.json`, edit it, and place it in the data volume (`/data/seed.json`) **before** the first start. After the first run, manage lists from the *Lists* page; the seed file is ignored.
+On first start the lists get defaults (generic locations, and the vendors seen in the Cerebrum inventory: Grass Valley, Cisco, Riedel, Adder, Daktronics, TSL). To start with your real lists instead, copy `seed.example.json` to `seed.json`, edit it, and place it in the data volume (`/data/seed.json`) **before** the first start. After the first run, manage lists from the *Lists* page; the seed file is ignored.
 
 ### Backups
 
@@ -44,6 +46,10 @@ Everything is in the `eng-tracker-data` volume (`/data/tracker.db`, SQLite WAL m
 ```bash
 docker exec eng-tracker python -c "import sqlite3; s=sqlite3.connect('/data/tracker.db'); d=sqlite3.connect('/data/backup.db'); s.backup(d)"
 ```
+
+### Inventory files stay out of git
+
+Inventory exports contain IPs, MAC addresses and serial numbers. `.gitignore` excludes `inventory*.xml`; import the file through the web UI rather than committing it.
 
 ## Run locally (no Docker)
 

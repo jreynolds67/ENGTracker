@@ -18,7 +18,7 @@ SEED_PATH = os.path.join(DATA_DIR, "seed.json")
 DEFAULT_SEED = {
     "locations": ["Master Control", "Machine Room", "Control Room 1", "Control Room 2", "Studio A", "Playout"],
     "engineers": [],
-    "vendors": [],
+    "vendors": ["Grass Valley", "Cisco", "Riedel", "Adder", "Daktronics", "TSL"],
 }
 
 ISSUE_STATUSES = ["Open", "In Progress", "Waiting on Vendor", "Monitoring", "Resolved"]
@@ -77,6 +77,11 @@ CREATE TABLE IF NOT EXISTS vendor_access (
     method TEXT NOT NULL, start_at TEXT NOT NULL, end_at TEXT,
     reason TEXT NOT NULL, authorized_by TEXT NOT NULL, ticket TEXT, issue_id INTEGER,
     created_at TEXT NOT NULL, updated_at TEXT NOT NULL, deleted INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS equipment (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL UNIQUE COLLATE NOCASE, model TEXT, ip TEXT, serial TEXT, product_code TEXT,
+    components TEXT NOT NULL DEFAULT '[]', source TEXT NOT NULL DEFAULT 'inventory',
+    updated_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS notes (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     parent_kind TEXT NOT NULL, parent_id INTEGER NOT NULL,
@@ -89,6 +94,7 @@ CREATE INDEX IF NOT EXISTS audit_row ON audit (kind, row_id);
 """
 
 app = Flask(__name__, static_folder="static", static_url_path="/static")
+app.config["MAX_CONTENT_LENGTH"] = 20 * 1024 * 1024  # inventory exports are ~100 KB
 
 
 def now():
@@ -248,11 +254,16 @@ def meta():
     lists = {k: [r["name"] for r in d.execute("SELECT name FROM lists WHERE kind=? ORDER BY name COLLATE NOCASE", (k,))]
              for k in LIST_KINDS}
     equipment = [r[0] for r in d.execute(
-        """SELECT DISTINCT equipment FROM (
-             SELECT equipment FROM changes WHERE deleted=0 UNION SELECT equipment FROM issues WHERE deleted=0
-             UNION SELECT equipment FROM vendor_access WHERE deleted=0)
-           WHERE equipment IS NOT NULL AND equipment != '' ORDER BY equipment COLLATE NOCASE""")]
-    return jsonify(lists=lists, equipment=equipment, issue_statuses=ISSUE_STATUSES,
+        """SELECT name FROM (
+             SELECT name FROM equipment
+             UNION SELECT equipment AS name FROM changes WHERE deleted=0
+             UNION SELECT equipment AS name FROM issues WHERE deleted=0
+             UNION SELECT equipment AS name FROM vendor_access WHERE deleted=0)
+           WHERE name IS NOT NULL AND name != '' GROUP BY name COLLATE NOCASE ORDER BY name COLLATE NOCASE""")]
+    # known component versions per device, used by the change form to suggest "version from"
+    info = {r["name"]: {"model": r["model"], "components": json.loads(r["components"])}
+            for r in d.execute("SELECT name, model, components FROM equipment")}
+    return jsonify(lists=lists, equipment=equipment, equipment_info=info, issue_statuses=ISSUE_STATUSES,
                    change_types=CHANGE_TYPES, access_methods=ACCESS_METHODS, now=now())
 
 
@@ -439,21 +450,118 @@ def timeline():
 
 @app.get("/api/equipment")
 def equipment_summary():
-    """Per-equipment 'what version is it on, and when did that change' from the change log."""
-    rows = db().execute(
-        """SELECT c.* FROM changes c
-           WHERE c.deleted=0 AND c.id = (
+    """One row per piece of equipment: what the inventory says it runs, and what the change log says.
+
+    `differs` is a hint that the two disagree (a possible unlogged change): the last logged
+    `to_version` is not any of the versions the inventory reports for that device.
+    """
+    d = db()
+    reg = {r["name"].lower(): row_dict(r) for r in d.execute("SELECT * FROM equipment")}
+    latest = {r["equipment"].lower(): row_dict(r) for r in d.execute(
+        """SELECT c.* FROM changes c WHERE c.deleted=0 AND c.id = (
              SELECT c2.id FROM changes c2 WHERE c2.deleted=0 AND c2.equipment = c.equipment COLLATE NOCASE
-             ORDER BY c2.occurred_at DESC, c2.id DESC LIMIT 1)
-           ORDER BY c.equipment COLLATE NOCASE""")
-    counts = {r["e"].lower(): r["n"] for r in db().execute(
+             ORDER BY c2.occurred_at DESC, c2.id DESC LIMIT 1)""")}
+    counts = {r["e"].lower(): r["n"] for r in d.execute(
         "SELECT equipment e, COUNT(*) n FROM changes WHERE deleted=0 GROUP BY equipment COLLATE NOCASE")}
     out = []
-    for r in rows:
-        d = row_dict(r)
-        d["change_count"] = counts.get(r["equipment"].lower(), 1)
-        out.append(d)
-    return jsonify(out)
+    for key in sorted(set(reg) | set(latest)):
+        r, c = reg.get(key), latest.get(key)
+        comps = json.loads(r["components"]) if r else []
+        inv_versions = {x["sw"] for x in comps if x.get("sw")}
+        out.append({
+            "name": r["name"] if r else c["equipment"],
+            "model": r and r["model"], "ip": r and r["ip"], "serial": r and r["serial"],
+            "components": comps, "in_inventory": bool(r),
+            "last_change": c and {"id": c["id"], "when": c["occurred_at"], "from_version": c["from_version"],
+                                  "to_version": c["to_version"], "engineer": c["engineer"], "location": c["location"]},
+            "change_count": counts.get(key, 0),
+            "differs": bool(c and c["to_version"] and inv_versions and c["to_version"] not in inv_versions),
+        })
+    imp = d.execute("SELECT v FROM meta WHERE k='inventory_import'").fetchone()
+    return jsonify(items=out, last_import=json.loads(imp["v"]) if imp else None)
+
+
+def parse_inventory(data):
+    """Parse a Grass Valley Cerebrum device-inventory export into one dict per frame (device).
+
+    The export is UTF-16 XML: <Frame> = one device, slot 0 = base unit (versions, serial, MAC),
+    slots 1+ = modules, each with their own software version.
+    """
+    import xml.etree.ElementTree as ET
+    if data[:2] in (b"\xff\xfe", b"\xfe\xff"):
+        text = data.decode("utf-16")
+    else:
+        text = data.decode("utf-8-sig", errors="replace")
+    start = text.find("<inventory")
+    if start < 0:
+        raise ValueError("Not a Cerebrum inventory file (no <inventory> element)")
+    root = ET.fromstring(text[start:])
+    g = lambda c, t: (c.findtext(t) or "").strip()  # noqa: E731
+    devices, file_time = [], g(root, "time")
+    for frame in root.findall("Frame"):
+        cards = sorted(frame.findall("Card"), key=lambda c: int(g(c, "Slot") or 0))
+        if not cards:
+            continue
+        base = cards[0]
+        name = g(base, "Device-Name") or next((g(c, "Device-Name") for c in cards if g(c, "Device-Name")), "")
+        if not name:
+            continue
+        comps = []
+        for c in cards:
+            if g(c, "SW-Version") or g(c, "HW-Version"):
+                slot = int(g(c, "Slot") or 0)
+                label = "Platform" if slot == 0 else (g(c, "Card_Description") or g(c, "Card_Type"))
+                comps.append({"slot": slot, "label": label, "type": g(c, "Card_Type"),
+                              "sw": g(c, "SW-Version") or None, "hw": g(c, "HW-Version") or None})
+        described = next((c for c in cards if g(c, "Card_Description")), None)
+        model = (f"{g(described, 'Card_Description')} ({g(described, 'Card_Type')})" if described else g(base, "Card_Type"))
+        devices.append({"name": name, "model": model or None, "ip": g(base, "IP-Address") or g(base, "IPAddress") or None,
+                        "serial": g(base, "Serial-Number") or None, "product_code": g(base, "Product-Code") or None,
+                        "components": comps})
+    return devices, file_time
+
+
+@app.post("/api/inventory/import")
+def inventory_import():
+    """Upload a Cerebrum inventory export (raw request body). Idempotent; reports version changes."""
+    data = request.get_data()
+    if not data:
+        abort(400, "empty upload")
+    try:
+        devices, file_time = parse_inventory(data)
+    except Exception as exc:  # malformed XML, wrong file type, bad encoding
+        abort(400, f"Could not read inventory file: {exc}")
+    d = db()
+    added = updated = unchanged = 0
+    version_changes = []
+    seen = set()
+    for dev in devices:
+        if dev["name"].lower() in seen:
+            continue  # same device name in two frames: keep the first
+        seen.add(dev["name"].lower())
+        old = d.execute("SELECT * FROM equipment WHERE name=?", (dev["name"],)).fetchone()
+        comps_json = json.dumps(dev["components"])
+        if not old:
+            d.execute("INSERT INTO equipment (name, model, ip, serial, product_code, components, updated_at) VALUES (?,?,?,?,?,?,?)",
+                      (dev["name"], dev["model"], dev["ip"], dev["serial"], dev["product_code"], comps_json, stamp()))
+            added += 1
+            continue
+        old_sw = {(x["slot"], x["label"]): x.get("sw") for x in json.loads(old["components"])}
+        for x in dev["components"]:
+            prev = old_sw.get((x["slot"], x["label"]))
+            if prev and x.get("sw") and prev != x["sw"]:
+                version_changes.append({"name": dev["name"], "component": x["label"], "from": prev, "to": x["sw"]})
+        new_vals = (dev["model"], dev["ip"], dev["serial"], dev["product_code"], comps_json)
+        if new_vals == (old["model"], old["ip"], old["serial"], old["product_code"], old["components"]):
+            unchanged += 1
+        else:
+            d.execute("UPDATE equipment SET model=?, ip=?, serial=?, product_code=?, components=?, updated_at=? WHERE id=?",
+                      new_vals + (stamp(), old["id"]))
+            updated += 1
+    summary = {"at": stamp(), "file_time": file_time, "devices": len(seen)}
+    d.execute("INSERT OR REPLACE INTO meta (k, v) VALUES ('inventory_import', ?)", (json.dumps(summary),))
+    d.commit()
+    return jsonify(added=added, updated=updated, unchanged=unchanged, version_changes=version_changes, **summary)
 
 
 @app.get("/api/export/<kind>.csv")
