@@ -289,7 +289,18 @@ def meta():
     info = {r["name"]: {"model": r["model"], "vendor": r["vendor"], "location": r["location"],
                         "components": json.loads(r["components"])}
             for r in d.execute("SELECT name, model, vendor, location, components FROM equipment WHERE hidden=0")}
-    return jsonify(lists=lists, equipment=equipment, equipment_info=info, issue_statuses=ISSUE_STATUSES,
+    # last logged "to" version per equipment: the quick-entry form starts "version from" at this
+    last_versions = {r["equipment"]: r["to_version"] for r in d.execute(
+        """SELECT c.equipment, c.to_version FROM changes c WHERE c.deleted=0 AND c.to_version IS NOT NULL AND c.id = (
+             SELECT c2.id FROM changes c2 WHERE c2.deleted=0 AND c2.to_version IS NOT NULL
+               AND c2.equipment = c.equipment COLLATE NOCASE ORDER BY c2.occurred_at DESC, c2.id DESC LIMIT 1)""")}
+    # where each device was last logged: the quick-entry form defaults Location to this
+    last_locations = {r["equipment"]: r["location"] for r in d.execute(
+        """SELECT c.equipment, c.location FROM changes c WHERE c.deleted=0 AND c.id = (
+             SELECT c2.id FROM changes c2 WHERE c2.deleted=0 AND c2.equipment = c.equipment COLLATE NOCASE
+             ORDER BY c2.occurred_at DESC, c2.id DESC LIMIT 1)""")}
+    return jsonify(lists=lists, equipment=equipment, equipment_info=info, last_versions=last_versions, last_locations=last_locations,
+                   issue_statuses=ISSUE_STATUSES,
                    change_types=CHANGE_TYPES, access_methods=ACCESS_METHODS, now=now())
 
 

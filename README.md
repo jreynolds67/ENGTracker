@@ -8,7 +8,7 @@ No internet access needed at runtime: no CDN assets, no external calls. Data liv
 
 | Page | Purpose |
 |---|---|
-| **Dashboard** (home) | Big buttons to **log a change**, **report an issue** or **log vendor access**; counts of unresolved issues / waiting on vendor / open vendor sessions (click one to see them); the waiting-on-vendor list, other active issues, open vendor sessions (with an *End session* button) and recent activity |
+| **Dashboard** (home) | One **quick-entry card** for logging a change, reporting an issue or logging vendor access (switch with Alt+1/2/3); counts of unresolved issues / waiting on vendor / open vendor sessions; the waiting-on-vendor list, other active issues, open vendor sessions (press `X` to end one) and recent activity |
 | **Activity** | **Changes, issues and vendor access in one list**, newest first. Tick which types to show and filter by search text, status (e.g. *Waiting on Vendor*, *vendor sessions in progress*), location, equipment, person, vendor and dates. *Problem started around* + a ± window shows everything near the day a problem began. Per-type CSV export respects the filters. Create any record type from here too |
 | **Equipment** | Your equipment list: location, vendor, model, IP, serial, versions from the Cerebrum inventory, and the last logged change. **Add**, **edit** and **remove** items; flags **⚠ check log** when the inventory's versions don't match the last logged change (a hint that a change was never written down). Click a device for its change history |
 | **Lists** | Manage the Location / Engineer / Vendor pick-lists: add, **rename** (optionally rewriting existing records) or remove |
@@ -25,6 +25,28 @@ Details:
 - **Audit trail**: editing records every field change with a timestamp (see *Edit history* in a record). Deleting is a soft delete: the record disappears from the app but a full copy stays in the database. This matters for the vendor access log.
 - **CSV export** on each list (respects current filters), notes included.
 - The app has **no login**: it assumes a trusted LAN. Timestamps are server local time (set `TZ`).
+
+## Keyboard-first
+
+Everything can be done without the mouse. The cursor is in the quick-entry card as soon as the dashboard opens.
+
+- **Type-ahead fields.** Equipment, location, engineer, vendor etc. match as you type (`mv 03` finds `NEU-MV-03`; punctuation is ignored). **Tab** or **Enter** accepts the highlighted suggestion; a name that isn't in the list is simply kept and added to the list on save.
+- **Smart defaults.** Choosing equipment fills its location and vendor, and "Version from" with the last version logged for it. Your name is remembered.
+- **Enter saves.** **Ctrl+Enter** saves and keeps the shared values (version, summary, location, vendor...) so rolling one update across many devices is `mv 04`, Tab, Ctrl+Enter, `mv 05`, Tab, Ctrl+Enter...
+- **Undo.** **Alt+Z** removes the last thing you logged.
+- **Alt+M** shows or hides the optional fields (time, type, ticket, notes).
+
+| Key | Does |
+|---|---|
+| `Alt+1` `Alt+2` `Alt+3` | Change / Issue / Vendor access form (works anywhere) |
+| `C` `I` `V` | Same, when you're not typing in a field |
+| `D` `A` `E` `L` | Go to Dashboard / Activity / Equipment / Lists |
+| `/` | Search the page |
+| `J` `K` or arrows, `Enter` | Move through rows, open one |
+| `N` | New item on the page (equipment on the Equipment page) |
+| In a record: `E` edit, `N` note (Ctrl+Enter sends), `X` end vendor session; in equipment: `E` edit, `C` log change, `R` remove | |
+| `?` | Show all shortcuts |
+| `Esc` | Close a dialog or leave the field |
 
 ## Deploy with Portainer
 
